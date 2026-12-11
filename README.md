@@ -2,6 +2,7 @@
 
 Watches FL.ru RSS and public Telegram channels, keeps the freelance orders that match your keywords and budget, and sends them to one Telegram chat.
 
+[![tests](https://github.com/Binary-Adventure/order-hunter/actions/workflows/tests.yml/badge.svg)](https://github.com/Binary-Adventure/order-hunter/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3da639?style=flat-square)](LICENSE)
 
 I wrote it for my own freelance start: the plan said 5-10 proposals a day, and reading FL.ru and a handful of Telegram channels by hand for that is an hour of scrolling. A fresh order also gets answered faster than an old one, so I wanted the matches pushed to me instead.
@@ -98,7 +99,6 @@ An order is marked seen only after Telegram accepted the message; a failed send 
 
 - No screenshot: matches are other people's orders. The evidence is the numbers above and `python -m hunter once --dry-run`, which reproduces the filtering on live data.
 - `run` was observed for about two and a half hours (17 cycles), not for days.
-- CI is configured in `.github/workflows/tests.yml` but had not run on GitHub when this was written.
 - Live delivery was checked in one chat only.
 - The markup of `t.me/s/` is not a contract. The only protection is the warning after 3 empty cycles; it fires once and repeats only after the source recovers and goes empty again.
 - Telegram budgets: the first ruble amount wins, so `200 руб / 1000 знаков` reads as 200 ₽. Dollars are ignored.
