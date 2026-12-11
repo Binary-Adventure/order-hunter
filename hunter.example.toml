@@ -1,0 +1,27 @@
+interval_minutes = 10
+db_path = "data/hunter.db"
+
+[filters]
+include = ["python", "пайтон", "парс", "бот", "скрипт", "автоматизац"]
+exclude = [
+    "wordpress", "1с", "битрикс", "отзыв", "копирайт",
+    # people offering themselves and non-dev vacancies that Telegram channels mix in
+    "меня зовут", "резюме", "ищу проект", "ищу себе", "ищу работу", "smm", "смм", "монтаж", "ассистент",
+    "ищете", "маркетолог", "администратор", "менеджер по продажам",
+]
+min_budget = 3000
+unknown_budget = "pass"   # pass | drop: what to do with orders that name no budget
+
+[sources.flru]
+enabled = true
+category = 5   # 5 = programming
+
+[sources.tgchannel]
+enabled = true
+channels = ["freelancetg_dev"]   # public t.me/s/<name> pages; checked 2026-12-10, the only dev-only channel that is alive
+
+# Kwork has no API; this reads the public list page. If you sell on Kwork, automated
+# reading may go against its terms and put your account at risk. Off unless you turn it on.
+[sources.kwork]
+enabled = false
+category = 41   # kwork.ru/projects?c=41

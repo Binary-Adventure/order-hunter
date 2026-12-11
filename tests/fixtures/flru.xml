@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Synthetic feed in the shape of the FL.ru RSS. The real feed is a list of other people's orders, so none of them is published here. -->
+<rss version="2.0">
+<channel>
+  <title>Заказы на FL.ru (Фри-ланс: Программирование)</title>
+  <link>https://example.com</link>
+  <description>Заказы/Предложения (пример)</description>
+  <language>ru-ru</language>
+  <pubDate>Thu, 10 Dec 2026 09:02:09 GMT</pubDate>
+  <item>
+    <title><![CDATA[Пример: бот для заметок]]></title>
+    <link>https://example.com/projects/1/primer-bot-dlya-zametok.html</link>
+    <description><![CDATA[Нужен бот, который сохраняет заметки.
+Пример текста для теста, не реальный заказ.]]></description>
+    <guid>https://example.com/projects/1/primer-bot-dlya-zametok.html</guid>
+    <category><![CDATA[Программирование / Python]]></category>
+    <pubDate>Thu, 10 Dec 2026 06:57:50 GMT</pubDate>
+  </item>
+  <item>
+    <title><![CDATA[Пример: парсер сайта (Бюджет: 100 000  &#8381;)]]></title>
+    <link>https://example.com/projects/2/primer-parser-sayta.html</link>
+    <description><![CDATA[Нужно собрать данные со страниц каталога. Пример текста для теста, не реальный заказ.]]></description>
+    <guid>https://example.com/projects/2/primer-parser-sayta.html</guid>
+    <category><![CDATA[Программирование / Python]]></category>
+    <pubDate>Wed, 09 Dec 2026 15:34:18 GMT</pubDate>
+  </item>
+</channel>
+</rss>
