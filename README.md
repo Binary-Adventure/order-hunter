@@ -5,6 +5,8 @@ Watches FL.ru RSS and public Telegram channels, keeps the freelance orders that 
 [![tests](https://github.com/Binary-Adventure/order-hunter/actions/workflows/tests.yml/badge.svg)](https://github.com/Binary-Adventure/order-hunter/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3da639?style=flat-square)](LICENSE)
 
+[English](README.md) · [Русский](README.ru.md)
+
 I wrote it for my own freelance start: the plan said 5-10 proposals a day, and reading FL.ru and a handful of Telegram channels by hand for that is an hour of scrolling. A fresh order also gets answered faster than an old one, so I wanted the matches pushed to me instead.
 
 59 tests, no network, no token: `python -m pytest`.
@@ -59,7 +61,9 @@ python -m hunter run                   # loops every interval_minutes; never exi
 | `tgchannel` | public preview `t.me/s/<channel>`, no token or login | first ruble amount in the post, best effort |
 | `kwork` | public list `kwork.ru/projects`, **off by default** | `priceLimit` field of the embedded JSON |
 
-Kwork has no API and I sell on it, so the source stays off unless `enabled = true`: automated reading may break its terms and put a seller account at risk.
+Kwork has no API, and I sell there too. The source is off by default and I do not recommend turning it on: automated reading of the project list may break Kwork's rules and get your account blocked on the platform, especially if you sell there. The plugin stays in the repo for anyone who consciously accepts that risk — `enabled = true` is entirely your decision and your risk.
+
+Disclaimer: this project is not affiliated with Kwork, FL.ru or Telegram and is not approved by them. The `kwork` plugin comes as is: I am not responsible for restrictions, a blocked account or any other consequence of turning it on. Following the rules of the sites you read orders from is your own responsibility.
 
 Most Telegram order channels mix marketing, sales and people offering themselves with developer orders. On 2026-12-10 four of them gave 0 developer orders in 73 posts, `freelancetg_dev` gave 5 in 20. Check a new channel with `once --dry-run` before you rely on it.
 
@@ -105,7 +109,7 @@ An order is marked seen only after Telegram accepted the message; a failed send 
 - Changing `include` or `exclude` does not resend old orders, they are already marked seen. Reset by deleting `data/hunter.db`.
 - One filter set and one chat for all sources.
 - `tgchannel` reads one page per channel (about 20 posts), so a burst between two cycles loses the older posts.
-- `kwork` is off because reading it is a risk for a seller's account.
+- `kwork` ships off and I do not recommend turning it on: automated reading may break Kwork's rules and block a seller's account (see Sources).
 
 <details>
 <summary>Layout and configuration</summary>
