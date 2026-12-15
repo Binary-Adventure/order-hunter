@@ -60,13 +60,13 @@ https://example.com/orders/1
 
 Anything not listed is not parsed.
 
-FL.ru budgets come from a parenthesized tail in the title; 36 of 60 FL.ru orders on 2026-12-10 named none. Telegram budgets are best effort: the first ruble amount in a post wins, so a rate quoted per 1,000 characters is read as the total, and dollar amounts are ignored. Kwork reads `priceLimit` from the embedded JSON. Each `tgchannel` read is one page per channel (about 20 posts), so a burst between two cycles loses the older posts. Channels are fetched one by one: a failing channel is logged and skipped, and the three-empty-cycle warning fires only when the whole source returns no posts.
+FL.ru budgets come from a parenthesized tail in the title; 36 of 60 FL.ru orders named none. Telegram budgets are best effort: the first ruble amount in a post wins, so a rate quoted per 1,000 characters is read as the total, and dollar amounts are ignored. Kwork reads `priceLimit` from the embedded JSON. Each `tgchannel` read is one page per channel (about 20 posts), so a burst between two cycles loses the older posts. Channels are fetched one by one: a failing channel is logged and skipped, and the three-empty-cycle warning fires only when the whole source returns no posts.
 
 Kwork has no API, and I sell there too. The source is off by default, and **I do not recommend turning it on**: automated reading of the project list may break Kwork's rules and get your account blocked on the platform, especially if you sell there. The plugin stays in the repo for anyone who consciously accepts that risk; `enabled = true` is entirely your decision and your risk.
 
 This project is not affiliated with Kwork, FL.ru or Telegram and is not approved by them. The `kwork` plugin comes as is: I am not responsible for restrictions, a blocked account or any other consequence of turning it on. Following the rules of the sites you read orders from is your own responsibility.
 
-Most Telegram order channels mix marketing, sales and people offering themselves with developer orders. On 2026-12-10 four such channels (`digitaltender`, `workk_on`, `freelancetaverna`, `webfrl`) produced 0 developer orders in 73 posts, while the developer-only `freelancetg_dev` matched 5 of 20. Check a new channel with `once --dry-run` before relying on it.
+Most Telegram order channels mix marketing, sales and people offering themselves with developer orders. Four such channels (`digitaltender`, `workk_on`, `freelancetaverna`, `webfrl`) produced 0 developer orders in 73 posts, while the developer-only `freelancetg_dev` matched 5 of 20. Check a new channel with `once --dry-run` before relying on it.
 
 ## How it works
 
