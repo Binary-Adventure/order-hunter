@@ -15,8 +15,6 @@ I wrote it for my own freelance start: the plan said 5-10 proposals a day, and r
 
 All three sources, keyword and budget filtering, SQLite dedupe, Telegram delivery, the `run` loop and the empty-source warning work; 59 tests, no network or token: `python -m pytest`.
 
-Live checks: `python -m hunter once --dry-run` on 2026-12-10 fetched 133 orders and matched 15. `python -m hunter run` ran from 2026-12-11 05:13 to 2026-12-12 12:28 MSK (188 cycles) and delivered 12 matches (3 from `flru`, 9 from `tgchannel`) into one chat, with no repeated post; three `tgchannel` fetch timeouts at 01:06, 01:16 and 01:26 on 2026-12-12 were logged and skipped, and the warning on the third cycle was not delivered because the Bot API timed out too. Run log: `data/run.log`, not in the repository.
-
 Not built: per-source filter overrides, more than one target chat, a web interface, accounts, automatic replies.
 
 ## Quick start
