@@ -13,9 +13,9 @@ I wrote it for my own freelance start: the plan said 5-10 proposals a day, and r
 
 ## Status
 
-All three sources, keyword and budget filtering, SQLite dedupe, Telegram delivery, the `run` loop and the empty-source warning work; 59 tests, no network or token: `python -m pytest`.
+All four sources, keyword and budget filtering, per-source filter overrides, SQLite dedupe, Telegram delivery, the `run` loop, the `channels` CLI and the empty-channel warning work; 129 tests, no network or token: `python -m pytest`.
 
-Not built: per-source filter overrides, more than one target chat, a web interface, accounts, automatic replies.
+Not built: more than one target chat, a web interface, accounts, automatic replies.
 
 ## Quick start
 
@@ -25,7 +25,8 @@ Requirements: Python 3.11 or newer (for `tomllib`) and `pip`; network access to 
 pip install -r requirements.txt
 cp hunter.example.toml hunter.toml     # PowerShell: Copy-Item hunter.example.toml hunter.toml
 python -m hunter once --dry-run        # fetch and filter, print matches, send and store nothing
-python -m pytest                       # 59 tests, no network or token
+python -m hunter channels list         # edit channels in hunter.toml (add/remove, --source tgchannel_en)
+python -m pytest                       # 129 tests, no network or token
 ```
 
 Sending matches to Telegram:
@@ -48,19 +49,22 @@ Need a Python script that collects a product catalog into a spreadsheet daily.
 https://example.com/orders/1
 ```
 
-`once --dry-run` prints each match with its source, budget, title, URL and the `include` keyword that matched, then a count such as `15 of 133 orders match`. `run` logs fetched counts per source, each sent order and `cycle done, sent N` per cycle.
+Budgets keep their currency: `12 000 ₽`, `$500`, `€300`; an order without one shows `бюджет не указан`.
+
+`once --dry-run` prints each match with its source, budget, title, URL and the `include` keyword that matched, then a count such as `15 of 133 orders match`. `run` logs fetched, new, hits, sent and dropped counts (by reason) per source, each sent order and `cycle done, sent N` per cycle.
 
 ## Supported inputs
 
 | Source | What it reads | Fixture |
 |---|---|---|
-| `flru` | FL.ru RSS, `category = 5` is programming, no login | `tests/fixtures/flru.xml` |
+| `flru` | FL.ru RSS, `category` is one id or a list, example `[5, 31]` (programming, AI), no login | `tests/fixtures/flru.xml` |
 | `tgchannel` | public preview `t.me/s/<channel>`, no token or login | `tests/fixtures/tgchannel.html` |
+| `tgchannel_en` | English-language channels: same parser, own filters and `seen` rows, off by default | `tests/fixtures/tgchannel.html` |
 | `kwork` | public list `kwork.ru/projects`, embedded JSON, off by default | `tests/fixtures/kwork.html` |
 
 Anything not listed is not parsed.
 
-FL.ru budgets come from a parenthesized tail in the title; 36 of 60 FL.ru orders named none. Telegram budgets are best effort: the first ruble amount in a post wins, so a rate quoted per 1,000 characters is read as the total, and dollar amounts are ignored. Kwork reads `priceLimit` from the embedded JSON. Each `tgchannel` read is one page per channel (about 20 posts), so a burst between two cycles loses the older posts. Channels are fetched one by one: a failing channel is logged and skipped, and the three-empty-cycle warning fires only when the whole source returns no posts.
+FL.ru budgets come from a parenthesized tail in the title; 36 of 60 FL.ru orders named none. Telegram budgets are best effort: the earliest amount in a post wins together with its currency (`₽`/руб, `$`/usd, `€`/eur; `тыс.`/`к`/`k` multiplies by 1000, decimals like `1.5k` are ignored), so a rate quoted per 1,000 characters is read as the total; amounts in different currencies are never converted. Kwork reads `priceLimit` from the embedded JSON and is always in rubles. Each Telegram channel read is one page per channel (about 20 posts), so a burst between two cycles loses the older posts. Channels are fetched one by one: a failing channel is logged and skipped, the rest of the source still runs, and the three-empty-cycle warning fires per channel.
 
 Kwork has no API, and I sell there too. The source is off by default, and **I do not recommend turning it on**: automated reading of the project list may break Kwork's rules and get your account blocked on the platform, especially if you sell there. The plugin stays in the repo for anyone who consciously accepts that risk; `enabled = true` is entirely your decision and your risk.
 
@@ -70,11 +74,11 @@ Most Telegram order channels mix marketing, sales and people offering themselves
 
 ## How it works
 
-Each cycle collects orders from every enabled source, skips ids already in the SQLite `seen` table, applies the filters, sends matches to the Telegram Bot API one per second, and marks them seen. An order is marked seen only after Telegram accepted the message; a failed send stops the cycle and leaves that order, and the rest of the queue, unseen for the next cycle. Orders that fail the filter are marked seen at once, so changing `include` or `exclude` does not resend old orders; delete `data/hunter.db` to reset.
+Each cycle collects orders from every enabled source, skips ids already in the SQLite `seen` table, applies the source's filters, sends matches to the Telegram Bot API one per second, and marks them seen. An order is marked seen only after Telegram accepted the message; a failed send stops the cycle and leaves that order, and the rest of the queue, unseen for the next cycle. Orders that fail the filter are marked seen at once, so changing `include` or `exclude` does not resend old orders; delete `data/hunter.db` to reset.
 
-The first run of a source is silent so a month of backlog does not land in the chat; `--backfill N` sends its newest N matches instead. At most 20 messages go out per cycle, one per second. Rows older than 60 days are deleted at the start of each cycle. One failing source is logged and skipped, the others still run. In `run`, a source that returns nothing 3 cycles in a row triggers one warning message in the chat; the counter resets when the source returns posts.
+The first run of a source is silent so a month of backlog does not land in the chat; the same holds for each Telegram channel, and `--backfill N` sends the newest N matches of each instead. At most 20 messages go out per cycle, one per second. Rows older than 60 days are deleted at the start of each cycle. One failing source is logged and skipped, the others still run. In `run`, a source or a Telegram channel (named `tgchannel:<channel>` in the warning) that returns nothing 3 cycles in a row triggers one warning message in the chat; the counter resets when it returns posts, and a warning whose send failed is retried next cycle.
 
-Keywords match at the start of a word, case-insensitive, over title and text, not as plain substrings: Telegram headers carry hashtags for "work", which a substring search for the Russian word for "bot" matched. There is no stemming, so Russian inflections need stems. `exclude` wins over `include`; `min_budget` applies when a budget is known; `unknown_budget = "pass"` keeps orders with no budget and `"drop"` removes them.
+Keywords match at the start of a word, case-insensitive, over title and text, not as plain substrings: Telegram headers carry hashtags for "work", which a substring search for the Russian word for "bot" matched. A leading `=` requires the whole word (`=bot` matches "bot" but not "bottom"). There is no stemming, so Russian inflections need stems. `exclude` wins over `include`; `min_budget` is an int (rubles only) or a per-currency table (`{RUB = 3000, USD = 50, EUR = 50}`), and a currency missing from the table is not checked; `unknown_budget = "pass"` keeps orders with no budget and `"drop"` removes them.
 
 <details>
 <summary>Schema, configuration and layout</summary>
@@ -82,24 +86,25 @@ Keywords match at the start of a word, case-insensitive, over title and text, no
 ```text
 hunter/
   __main__.py   python -m hunter
-  cli.py        once | once --dry-run | run  (--config, --backfill N)
-  config.py     loads hunter.toml, validates filters, interval_minutes >= 5
-  cycle.py      collect, dedupe, filter, 20-message cap, empty-source warning
-  filters.py    word-start keyword match, budget rules
+  cli.py        once | once --dry-run | run | channels list|add|remove  (--config, --backfill N, --source)
+  channels.py   edits the channels list in hunter.toml in place, validates usernames and links
+  config.py     loads hunter.toml, validates global and per-source filters, interval_minutes >= 5
+  cycle.py      collect, dedupe, filter, 20-message cap, per-channel empty warning
+  filters.py    word-start keyword match ("=" = whole word), per-currency budget rules
   models.py     Order
   notify.py     message format, Bot API call (the token never ends up in an error text)
   store.py      SQLite table seen(source, ext_id, first_seen, sent), 60-day cleanup
-  sources/      __init__.py registry (kwork off by default), flru.py, tgchannel.py, kwork.py
+  sources/      __init__.py registry (kwork and tgchannel_en off by default), flru.py, tgchannel.py, kwork.py
 tests/fixtures/ synthetic responses in the shape of FL.ru, a Telegram channel page and Kwork
 ```
 
-Settings live in `hunter.toml`: `interval_minutes` (default 10, floor 5), `db_path` (default `data/hunter.db`), `[filters]` (`include`, `exclude`, `min_budget`, `unknown_budget` as `pass` or `drop`) and `[sources.*]` (`flru.category = 5`, `tgchannel.channels`, `kwork` needs `enabled = true`). `.env` holds `BOT_TOKEN` and `CHAT_ID`. The default keyword lists in `hunter.example.toml` are Russian stems and exclusion words tuned for mixed Telegram channels.
+Settings live in `hunter.toml`: `interval_minutes` (default 10, floor 5), `db_path` (default `data/hunter.db`), `[filters]` (`include`, `exclude`, `min_budget` as an int or a per-currency table, `unknown_budget` as `pass` or `drop`) and `[sources.*]` (`flru.category` is an int or a list, example `[5, 31]`; `tgchannel.channels`; `tgchannel_en` is off by default and carries its own `[sources.tgchannel_en.filters]`; `kwork` needs `enabled = true`). A `[sources.<name>.filters]` block overrides the keys it names for that source only (`include`, `exclude`, `min_budget`, `unknown_budget`); keys it does not name fall back to `[filters]`, and a `min_budget` table in an override replaces the global table whole. `python -m hunter channels list|add|remove [--source tgchannel|tgchannel_en]` edits the channel list in `hunter.toml` in place: `add` accepts `@name`, `name`, `t.me/name`, `t.me/s/name` or a post link, skips names already listed, and turns a disabled source on when it actually adds; `remove` reports names that were not listed. `.env` holds `BOT_TOKEN` and `CHAT_ID`. The default keyword lists in `hunter.example.toml` are Russian stems and exclusion words tuned for mixed Telegram channels; the `tgchannel_en` block has its own English stems and dollar/euro thresholds.
 
 </details>
 
 ## Known issues
 
-- When `t.me/s/` changes its page markup, a channel returns no posts without an error, and you learn about it only after three empty cycles in a row (30 minutes at the default interval) from one warning in the chat. If the Bot API is unreachable at that moment, the warning is not retried for the same outage. No workaround yet beyond watching the log. <!-- hunter/cycle.py: _watch_empty -->
+- When `t.me/s/` changes its page markup, a channel returns no posts without an error, and you learn about it only after three empty cycles in a row (30 minutes at the default interval) from one warning in the chat naming the channel. No workaround yet beyond watching the log. <!-- hunter/cycle.py: _watch_empty -->
 - Running `once` from cron or Task Scheduler instead of a continuous `run` disables the empty-source warning, because the three-cycle counter lives in process memory. A broken source stays silent until you check the log. Workaround: keep `python -m hunter run` running. <!-- hunter/cli.py: main; hunter/cycle.py: _watch_empty -->
 
 ## License

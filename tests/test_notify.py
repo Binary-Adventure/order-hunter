@@ -2,7 +2,7 @@ import pytest
 import requests
 
 from hunter.models import Order
-from hunter.notify import format_order, make_sender
+from hunter.notify import budget_text, format_order, make_sender
 
 
 def order(**kw):
@@ -22,8 +22,24 @@ def test_long_text_is_cut_to_300():
 
 
 def test_budget_shown_or_marked_unknown():
-    assert "12 000 ₽" in format_order(order(budget_rub=12000))
+    assert "12 000 ₽" in format_order(order(budget=12000))
     assert "бюджет не указан" in format_order(order())
+
+
+@pytest.mark.parametrize(
+    "kw, expected",
+    [
+        (dict(budget=1200), "1 200 ₽"),
+        (dict(budget=500, currency="USD"), "$500"),
+        (dict(budget=12000, currency="USD"), "$12 000"),
+        (dict(budget=300, currency="EUR"), "€300"),
+        (dict(budget=12000, currency="EUR"), "€12 000"),
+        (dict(budget=12000, currency="GBP"), "12000 GBP"),
+        (dict(budget=None, currency="USD"), "бюджет не указан"),
+    ],
+)
+def test_budget_text_by_currency(kw, expected):
+    assert budget_text(order(**kw)) == expected
 
 
 class Resp:

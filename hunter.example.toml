@@ -2,23 +2,50 @@ interval_minutes = 10
 db_path = "data/hunter.db"
 
 [filters]
-include = ["python", "пайтон", "парс", "бот", "скрипт", "автоматизац"]
+include = [
+    "python", "пайтон", "парс", "бот", "скрипт", "автоматизац",
+    "discord", "дискорд", "телеграм", "telegram", "aiogram", "=тг", "=вк",
+    "excel", "эксель", "таблиц", "google sheets", "гугл табл",
+    "sql", "sqlite", "postgres", "=бд", "баз данных", "выгруз", "сбор данных", "датасет", "csv", "json",
+    "=api", "интеграц", "fastapi",
+]
 exclude = [
     "wordpress", "1с", "битрикс", "отзыв", "копирайт",
     # people offering themselves and non-dev vacancies that Telegram channels mix in
     "меня зовут", "резюме", "ищу проект", "ищу себе", "ищу работу", "smm", "смм", "монтаж", "ассистент",
     "ищете", "маркетолог", "администратор", "менеджер по продажам",
+    # homework and the owner's weak areas
+    "курсов", "диплом", "лабораторн", "логотип", "дизайн", "верстк", "selenium", "капч", "unity",
+    "пентест", "=qa", "тестировщ", "аффилиат",
 ]
+# min_budget: an int (RUB only) or a per-currency table {RUB = 3000, USD = 50, EUR = 50}.
+# A currency missing from the table is not checked. A source override replaces the whole table.
 min_budget = 3000
 unknown_budget = "pass"   # pass | drop: what to do with orders that name no budget
 
 [sources.flru]
 enabled = true
-category = 5   # 5 = programming
+category = [5, 31]   # 5 programming, 31 AI; may also be a single int
 
 [sources.tgchannel]
 enabled = true
-channels = ["freelancetg_dev"]   # public t.me/s/<name> pages; checked 2026-12-10, the only dev-only channel that is alive
+# Add/remove public channels manually: python -m hunter channels add <t.me/name or @name>
+# (python -m hunter channels list | remove ...; --source tgchannel_en for the English source).
+# Only public channels with a t.me/s/<name> preview work; groups have no preview.
+channels = [
+    "freelancetg_dev", "freelancetg_web", "digitaltender", "workk_on",
+    "freelancetaverna", "zakazy_it", "frilans", "freelance_feed", "fa_chatbots",
+]   # public t.me/s/<name> pages; checked 2026-12-15, candidates 2026-12-16 (fa_chatbots active orders; frilans/freelance_feed weak)
+
+# English-language channels: same parser, own filters and seen rows. Add channel names yourself.
+[sources.tgchannel_en]
+enabled = false
+channels = []
+
+[sources.tgchannel_en.filters]
+include = ["python", "=bot", "=bots", "telegram bot", "discord bot", "scrap", "pars", "automat", "excel", "google sheets", "=api", "integrat", "csv", "sql"]
+exclude = ["seeking work", "for hire", "hire me", "available for", "my portfolio", "wordpress", "shopify", "design", "logo"]
+min_budget = { USD = 50, EUR = 50, RUB = 3000 }
 
 # Kwork has no API; this reads the public list page. If you sell on Kwork, automated
 # reading may go against its terms and put your account at risk. Off unless you turn it on.

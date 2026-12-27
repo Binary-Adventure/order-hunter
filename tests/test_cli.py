@@ -3,8 +3,8 @@ import pytest
 from hunter import cli, cycle
 from hunter.models import Order
 
-ORDER = Order("flru", "1", "Парсер сайта", "", "https://x/1", budget_rub=12000)
-OTHER = Order("flru", "2", "Логотип", "", "https://x/2", budget_rub=12000)
+ORDER = Order("flru", "1", "Парсер сайта", "", "https://x/1", budget=12000)
+OTHER = Order("flru", "2", "Логотип", "", "https://x/2", budget=12000)
 
 
 def conf(tmp_path, extra: str = "") -> str:

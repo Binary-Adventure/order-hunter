@@ -1,5 +1,6 @@
 ﻿from pathlib import Path
 
+from hunter.sources import flru
 from hunter.sources.flru import parse, split_title
 
 FIXTURE = Path(__file__).parent / "fixtures" / "flru.xml"
@@ -22,8 +23,8 @@ def test_fixture_parses():
 
 def test_fixture_budget_and_clean_title():
     no_tail, with_budget = parse(FIXTURE.read_bytes())
-    assert no_tail.budget_rub is None
-    assert with_budget.budget_rub == 100000
+    assert no_tail.budget is None
+    assert with_budget.budget == 100000 and with_budget.currency == "RUB"
     assert with_budget.title == "Пример: парсер сайта"
 
 
@@ -51,3 +52,24 @@ def test_broken_item_is_skipped():
 def test_bad_date_does_not_break_feed():
     xml = feed(item("Ok") + "<pubDate>not a date</pubDate>")
     assert parse(xml)[0].published is None
+
+
+def test_category_list_builds_urls_and_fetch_dedupes(monkeypatch):
+    assert flru.urls([5, 2]) == [flru.URL + "?category=5", flru.URL + "?category=2"]
+    called = []
+    xml = FIXTURE.read_bytes()
+
+    class Resp:
+        content = xml
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, **kw):
+        called.append(url)
+        return Resp()
+
+    monkeypatch.setattr(flru.requests, "get", get)
+    orders = flru.fetch({"category": [5, 2]})
+    assert called == [flru.URL + "?category=5", flru.URL + "?category=2"]
+    assert len(orders) == 2

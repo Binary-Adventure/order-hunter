@@ -43,7 +43,7 @@ def parse(xml: str | bytes) -> list[Order]:
                 title=title,
                 text=(item.findtext("description") or "").strip(),
                 url=link.strip(),
-                budget_rub=budget,
+                budget=budget,
                 category=item.findtext("category"),
                 published=_date(item.findtext("pubDate")),
             )
@@ -51,8 +51,17 @@ def parse(xml: str | bytes) -> list[Order]:
     return orders
 
 
+def urls(category) -> list[str]:
+    if isinstance(category, list):
+        return [f"{URL}?category={c}" for c in category] or [URL]
+    return [URL + (f"?category={category}" if category else "")]
+
+
 def fetch(cfg: dict) -> list[Order]:
-    url = URL + (f"?category={cfg['category']}" if cfg.get("category") else "")
-    r = requests.get(url, headers={"User-Agent": "order-hunter/0.1"}, timeout=15)
-    r.raise_for_status()
-    return parse(r.content)
+    orders: dict[str, Order] = {}
+    for url in urls(cfg.get("category")):
+        r = requests.get(url, headers={"User-Agent": "order-hunter/0.1"}, timeout=15)
+        r.raise_for_status()
+        for o in parse(r.content):
+            orders.setdefault(o.ext_id, o)
+    return list(orders.values())

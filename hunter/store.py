@@ -23,8 +23,15 @@ def is_seen(conn: sqlite3.Connection, source: str, ext_id: str) -> bool:
     return row is not None
 
 
-def has_rows(conn: sqlite3.Connection, source: str) -> bool:
-    return conn.execute("SELECT 1 FROM seen WHERE source = ? LIMIT 1", (source,)).fetchone() is not None
+def has_rows(conn: sqlite3.Connection, source: str, prefix: str = "") -> bool:
+    if not prefix:
+        return conn.execute("SELECT 1 FROM seen WHERE source = ? LIMIT 1", (source,)).fetchone() is not None
+    # substr instead of LIKE: "_" in channel names is a LIKE wildcard; lower() folds ASCII only, which fits channel names
+    row = conn.execute(
+        "SELECT 1 FROM seen WHERE source = ? AND lower(substr(ext_id, 1, ?)) = lower(?) LIMIT 1",
+        (source, len(prefix), prefix),
+    ).fetchone()
+    return row is not None
 
 
 def mark_seen(conn: sqlite3.Connection, source: str, ext_id: str, sent: bool = False) -> None:

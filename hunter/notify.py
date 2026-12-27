@@ -7,10 +7,18 @@ from hunter.models import Order
 API = "https://api.telegram.org/bot{token}/sendMessage"
 
 
+SYMBOLS = {"USD": "$", "EUR": "€"}
+
+
 def budget_text(o: Order) -> str:
-    if o.budget_rub is None:
+    if o.budget is None:
         return "бюджет не указан"
-    return f"{o.budget_rub:,}".replace(",", " ") + " ₽"
+    n = f"{o.budget:,}".replace(",", " ")
+    if o.currency == "RUB":
+        return n + " ₽"
+    if o.currency in SYMBOLS:
+        return SYMBOLS[o.currency] + n
+    return f"{o.budget} {o.currency}"
 
 
 def format_order(o: Order, limit: int = 300) -> str:

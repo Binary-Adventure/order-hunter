@@ -25,7 +25,7 @@ def parse(page: str) -> list[Order]:
                 title=w["name"].strip(),
                 text=(w.get("description") or "").strip(),
                 url=f"{URL}/{w['id']}/view",
-                budget_rub=int(float(price)) if price else None,
+                budget=int(float(price)) if price else None,
                 category=str(w["category_id"]) if w.get("category_id") else None,
                 published=datetime.fromisoformat(w["date_create"]) if w.get("date_create") else None,
             )

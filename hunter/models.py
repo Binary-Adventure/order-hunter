@@ -9,6 +9,7 @@ class Order:
     title: str
     text: str
     url: str
-    budget_rub: int | None = None
+    budget: int | None = None
+    currency: str = "RUB"
     category: str | None = None
     published: datetime | None = None
