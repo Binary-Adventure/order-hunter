@@ -1,0 +1,89 @@
+version = "2026-12-31"
+# Sales policy: free responses only; new verticals allowed (owner 2026-12-30, ADR-06/07).
+# 2026-12-31: MVP-2 triage — per-source sendability and a proposal length cap.
+
+[rules]
+paid_responses_allowed = false
+price_500_is_not_skip_reason = true
+auto_send_requires_acceptance_template = true
+extra_fit_auto_send = false
+fit_auto_send_min = 4.0
+fit_borderline_min = 3.0
+max_auto_per_day = 2
+proposal_max_chars = 3000
+
+[hard_stops]
+# Russian hard-stops list inflected forms: «обход/обхода/обходом капчи» so
+# «скрипт для обхода капчи» cannot slip through substring matching.
+keywords = ["обход капчи", "обхода капчи", "обходом капчи", "captcha bypass", "взлом", "слив баз", "база контактов", "массовая рассылка", "спам-рассылк", "парсинг персональных данных"]
+
+[sendability]
+# How a response can be delivered from each source: free push, paid connect,
+# unknown (needs a manual check) — inaccessible is reserved for dead channels.
+kwork = "free"
+flru = "paid"
+hh = "free"
+freelance_tg = "free"
+flaks = "unknown"
+geekjob = "unknown"
+tgchannel = "free"
+
+[[verticals]]
+key = "salebot"
+title = "Salebot support bots"
+core = false
+allowed_to_respond = true
+auto_send = false
+acceptance_template_required = true
+review_required = true
+keywords = ["salebot", "селбот", "сейлбот"]
+
+[[verticals]]
+key = "vpn_bots"
+title = "VPN bots (Marzban / 3X-UI on VPS)"
+core = false
+allowed_to_respond = true
+auto_send = false
+acceptance_template_required = true
+review_required = true
+keywords = ["marzban", "3x-ui", "3x ui", "3х-ui", "3х ui", "x-ui", "vpn-бот", "vpn бот", "vpn-панел", "vpn панел", "vpn панель", "vless"]
+
+[[verticals]]
+key = "tutoring"
+title = "Tutoring / teaching (informatics, Python)"
+core = false
+allowed_to_respond = true
+auto_send = false
+acceptance_template_required = true
+review_required = true
+keywords = ["репетитор", "учитель", "преподаватель", "tutor", "teacher", "информатик", "уроки python", "обучение python", "tutorial video", "учебн"]
+
+[[verticals]]
+key = "smm"
+title = "SMM administrator"
+core = false
+allowed_to_respond = true
+auto_send = false
+acceptance_template_required = true
+review_required = true
+keywords = ["смм", "smm", "администратор соц", "ведение соц", "продвижение", "реклама в соц", "таргетолог", "таргетированная"]
+
+[[verticals]]
+key = "content_creator"
+title = "Content creator"
+core = false
+allowed_to_respond = true
+auto_send = false
+acceptance_template_required = true
+review_required = true
+keywords = ["контент-мейкер", "контентмейкер", "контент мейкер", "создание контента", "монтаж", "shorts", "клипы", "reels", "видео для", "контент-план", "оформление каналов", "прогрев каналов", "ютуб", "tiktok"]
+
+[[verticals]]
+key = "python_automation"
+title = "Python automation, bots, parsers, API"
+core = true
+allowed_to_respond = true
+auto_send = true
+acceptance_template_required = false
+review_required = false
+keywords = ["python", "бот", "парсер", "api", "автоматизац", "aiogram", "telegram", "скрипт", "интеграц", "crm", "google sheets", "n8n"]

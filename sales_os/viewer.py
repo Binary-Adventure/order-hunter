@@ -1,7 +1,11 @@
-"""Offline HTML board over the Sales OS store (MA-087 MVP-1, part C).
+"""Offline HTML board over the Sales OS store (MA-087 MVP-1/2, part C).
 
 One static page, inline CSS/JS only, no external fonts/scripts/images and no
 network access; every DB value is escaped with html.escape(quote=True).
+
+MVP-2: reads listing.fit / sendability / priority, the triage and draft
+queues straight from SQL (queries helpers may not exist yet) and survives a
+pre-003 database by checking the actual listing columns first.
 """
 
 import html
@@ -15,23 +19,23 @@ from sales_os.db import utc_now
 
 _TITLE_CLIP = 200
 _QUEUE_LIMIT = 50
+_MINI_QUEUE_LIMIT = 30
+_DRAFT_SCAN_LIMIT = 100000
 _DASH = "—"
 _REVIEW_ORDER = ("new", "needs_detail", "triaged", "skipped")
 _STATE_ORDER = ("open", "closed", "expired", "unknown")
 _RESPONSE_ORDER = (
     "draft", "ready", "sending", "sent", "failed", "replied", "qualified", "won", "lost",
 )
-
-_LISTING_SQL = (
-    " SELECT l.id, l.source, l.external_id, l.url, l.title, l.budget_text, l.vertical,"
-    " l.extra_fit, l.state, l.review_state, l.published_at, l.created_at,"
-    " r.status AS response_status,"
-    " (SELECT COUNT(*) FROM duplicate_link d"
-    "   WHERE d.listing_a_id = l.id OR d.listing_b_id = l.id) AS dup_count,"
-    " (SELECT COUNT(*) FROM sighting s WHERE s.listing_id = l.id) AS sightings"
-    " FROM listing l LEFT JOIN response r ON r.listing_id = l.id"
-    " ORDER BY l.published_at DESC, l.id DESC"
-)
+_SENDABILITY_ORDER = ("free", "paid", "unknown", "inaccessible")
+_SENDABILITY_LABELS = {
+    "free": ("бесплатно", "ok"),
+    "paid": ("платно", "warn"),
+    "unknown": ("?", "muted"),
+    "inaccessible": ("недоступно", "err"),
+}
+# Migration 003 columns: absent on an older database, detected via PRAGMA.
+_NEW_LISTING_COLS = ("fit", "sendability", "priority")
 
 
 def _e(value) -> str:
@@ -49,12 +53,26 @@ def _num(value) -> str:
     return str(value) if value else _DASH
 
 
+def _kpi_value(value) -> str:
+    """KPI number; a missing count (schema too old) shows as a dash."""
+    return str(value) if value is not None else _DASH
+
+
 def _clip(text: str, limit: int = _TITLE_CLIP) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def _is_url(value) -> bool:
     return str(value or "").lower().startswith(("http://", "https://"))
+
+
+def _sendability_cell(value) -> str:
+    """Labeled sendability (free/paid/unknown/inaccessible); other -> raw."""
+    entry = _SENDABILITY_LABELS.get(str(value or ""))
+    if entry is None:
+        return _show(value)
+    label, cls = entry
+    return f'<span class="{cls}">{_e(label)}</span>'
 
 
 def render(conn: sqlite3.Connection) -> str:
@@ -83,15 +101,55 @@ def write(conn: sqlite3.Connection, out_path: str | Path) -> int:
     return len(data["listings"])
 
 
+def _listing_columns(conn: sqlite3.Connection) -> set:
+    """Actual listing column names: migration 003 columns may be absent."""
+    return {row[1] for row in conn.execute("PRAGMA table_info(listing)")}
+
+
+def _new_listing_select(cols: set) -> str:
+    """'l.fit, l.sendability, l.priority,' limited to the columns that exist."""
+    return "".join(f" l.{name}," for name in _NEW_LISTING_COLS if name in cols)
+
+
+def _listing_fields(cols: set) -> str:
+    """Listing columns for queue views: identity + content + 003 columns."""
+    fields = "id AS listing_id, source, external_id, title, url, vertical, policy_version"
+    return fields + "".join(f", {name}" for name in _NEW_LISTING_COLS if name in cols)
+
+
+def _listing_sql(cols: set) -> str:
+    return (
+        " SELECT l.id, l.source, l.external_id, l.url, l.title, l.budget_text, l.vertical,"
+        " l.extra_fit, l.state, l.review_state, l.published_at, l.created_at,"
+        + _new_listing_select(cols)
+        + " r.status AS response_status,"
+        " (SELECT COUNT(*) FROM duplicate_link d"
+        "   WHERE d.listing_a_id = l.id OR d.listing_b_id = l.id) AS dup_count,"
+        " (SELECT COUNT(*) FROM sighting s WHERE s.listing_id = l.id) AS sightings"
+        " FROM listing l LEFT JOIN response r ON r.listing_id = l.id"
+        " ORDER BY l.published_at DESC, l.id DESC"
+    )
+
+
 def _collect(conn: sqlite3.Connection) -> dict:
-    queue, queue_total = _detail_queue(conn)
+    cols = _listing_columns(conn)
+    queue, queue_total = _detail_queue(conn, cols)
+    triage, triage_total = _triage_queue(conn, cols)
+    draft, draft_total = _draft_queue(conn)
     return {
         "generated_at": utc_now(),
         "report": queries.report(conn),
         "sources": _source_health(conn),
         "queue": queue,
         "queue_total": queue_total,
-        "listings": [dict(row) for row in conn.execute(_LISTING_SQL)],
+        "triage": triage,
+        "triage_total": triage_total,
+        "draft": draft,
+        "draft_total": draft_total,
+        "fit_count": _count_fit(conn, cols),
+        "sendability": _sendability_breakdown(conn, cols),
+        "cols": cols,
+        "listings": [dict(row) for row in conn.execute(_listing_sql(cols))],
     }
 
 
@@ -133,59 +191,167 @@ def _source_health(conn: sqlite3.Connection) -> list | None:
     ]
 
 
-def _detail_queue(conn: sqlite3.Connection) -> tuple[list | None, int]:
-    """Pending detail jobs (first _QUEUE_LIMIT); (None, 0) when `job` is missing."""
+def _payload(raw) -> dict:
+    """Job payload as a dict; broken JSON or a non-object becomes empty."""
     try:
-        total = conn.execute(
-            "SELECT COUNT(*) FROM job WHERE kind = 'detail' AND status = 'pending'"
-        ).fetchone()[0]
-        rows = conn.execute(
-            "SELECT id, payload FROM job WHERE kind = 'detail' AND status = 'pending'"
-            " ORDER BY id LIMIT ?",
-            (_QUEUE_LIMIT,),
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _pending_jobs(conn: sqlite3.Connection, kind: str) -> list | None:
+    """All pending job rows of one kind (id, payload); None without `job`."""
+    try:
+        return conn.execute(
+            "SELECT id, payload FROM job WHERE kind = ? AND status = 'pending'"
+            " ORDER BY id",
+            (kind,),
         ).fetchall()
     except sqlite3.OperationalError:
+        return None
+
+
+def _detail_queue(conn: sqlite3.Connection, cols: set) -> tuple[list | None, int]:
+    """Pending detail jobs (first _QUEUE_LIMIT) as view rows + their total."""
+    jobs = _pending_jobs(conn, "detail")
+    if jobs is None:
         return None, 0
-    jobs = []
-    for row in rows:
-        payload: dict = {}
-        try:
-            parsed = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            parsed = None
-        if isinstance(parsed, dict):
-            payload = parsed
-        jobs.append({
+    view = []
+    for row in jobs[:_QUEUE_LIMIT]:
+        payload = _payload(row["payload"])
+        view.append({
             "id": row["id"],
             "reason": payload.get("reason"),
-            **_resolve_job_listing(conn, payload),
+            **_resolve_job_listing(conn, payload, cols),
         })
-    return jobs, int(total)
+    return view, len(jobs)
 
 
-def _resolve_job_listing(conn: sqlite3.Connection, payload: dict) -> dict:
+def _triage_queue(conn: sqlite3.Connection, cols: set) -> tuple[list | None, int]:
+    """Pending triage jobs unfolded into listing rows (first _MINI_QUEUE_LIMIT).
+
+    Every payload listing_ids entry becomes its own row; the total counts all
+    listing_ids across pending triage jobs. A job without a usable listing_ids
+    falls back to the single-row payload resolution.
+    """
+    jobs = _pending_jobs(conn, "triage")
+    if jobs is None:
+        return None, 0
+    rows: list = []
+    total = 0
+    for job in jobs:
+        payload = _payload(job["payload"])
+        ids = payload.get("listing_ids")
+        if isinstance(ids, list) and ids:
+            ids = [i for i in ids if i is not None]
+            total += len(ids)
+            for listing_id in ids:
+                if len(rows) < _MINI_QUEUE_LIMIT:
+                    row = _triage_listing_row(conn, listing_id, cols)
+                    if row is not None:
+                        rows.append(row)
+            continue
+        total += 1
+        if len(rows) < _MINI_QUEUE_LIMIT:
+            resolved = _resolve_job_listing(conn, payload, cols)
+            rows.append({
+                **resolved,
+                "decision": _last_decision(
+                    conn, resolved.get("listing_id"), resolved.get("policy_version")
+                ),
+            })
+    return rows, total
+
+
+def _triage_listing_row(conn: sqlite3.Connection, listing_id, cols: set) -> dict | None:
+    """One triage row for a listing id; None when the id resolves to nothing."""
+    row = conn.execute(
+        f"SELECT {_listing_fields(cols)} FROM listing WHERE id = ?",
+        (listing_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    listing = dict(row)
+    listing["decision"] = _last_decision(conn, listing_id, listing.get("policy_version"))
+    return listing
+
+
+def _last_decision(conn: sqlite3.Connection, listing_id, policy_version) -> str | None:
+    """Decision of the listing's latest assessment at its policy version;
+    agent assessments beat policy ones, then the newest id (as draft_queue)."""
+    if listing_id is None:
+        return None
+    row = conn.execute(
+        "SELECT decision FROM assessment WHERE listing_id = ? AND policy_version = ?"
+        " ORDER BY CASE source WHEN 'agent' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+        (listing_id, policy_version),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def _resolve_job_listing(conn: sqlite3.Connection, payload: dict, cols: set) -> dict:
     """The job's listing fields: by listing_id, or source/external_id from the
     payload; whatever identity the payload itself carries as a fallback."""
+    fields = _listing_fields(cols)
     row = None
     if payload.get("listing_id") is not None:
         row = conn.execute(
-            "SELECT source, external_id, title, url FROM listing WHERE id = ?",
+            f"SELECT {fields} FROM listing WHERE id = ?",
             (payload["listing_id"],),
         ).fetchone()
     elif payload.get("source") and payload.get("external_id"):
         row = conn.execute(
-            "SELECT source, external_id, title, url FROM listing"
-            " WHERE source = ? AND external_id = ?",
+            f"SELECT {fields} FROM listing WHERE source = ? AND external_id = ?",
             (payload["source"], payload["external_id"]),
         ).fetchone()
     if row is not None:
         return dict(row)
-    return {
+    resolved = {
+        "listing_id": payload.get("listing_id"),
         "source": payload.get("source"),
         "external_id": payload.get("external_id"),
         "title": payload.get("title"),
         "url": payload.get("url"),
+        "vertical": payload.get("vertical"),
+        "policy_version": payload.get("policy_version"),
     }
+    for name in _NEW_LISTING_COLS:
+        resolved[name] = payload.get(name)
+    return resolved
+
+
+def _draft_queue(conn: sqlite3.Connection) -> tuple[list | None, int | None]:
+    """Draft-ready listings straight from queries.draft_queue (no duplicate
+    condition to drift from); first _MINI_QUEUE_LIMIT rows + the full total.
+    (None, None) when the schema is too old for the helper's query."""
+    try:
+        rows = queries.draft_queue(conn, limit=_DRAFT_SCAN_LIMIT)
+    except sqlite3.OperationalError:
+        return None, None
+    return rows[:_MINI_QUEUE_LIMIT], len(rows)
+
+
+def _count_fit(conn: sqlite3.Connection, cols: set) -> int | None:
+    """Listings with a non-NULL fit; None when the column does not exist."""
+    if "fit" not in cols:
+        return None
+    return conn.execute(
+        "SELECT COUNT(*) FROM listing WHERE fit IS NOT NULL"
+    ).fetchone()[0]
+
+
+def _sendability_breakdown(conn: sqlite3.Connection, cols: set) -> list | None:
+    """Sendability chip counts; None when the column does not exist."""
+    if "sendability" not in cols:
+        return None
+    counts = {
+        row[0]: row[1]
+        for row in conn.execute(
+            "SELECT sendability, COUNT(*) FROM listing GROUP BY sendability"
+        )
+    }
+    return _ordered(counts, _SENDABILITY_ORDER)
 
 
 def _page(data: dict) -> str:
@@ -197,7 +363,13 @@ def _page(data: dict) -> str:
         page_top,
         _summary_html(data),
         _sources_html(data["sources"]),
-        _queue_html(data["queue"], data["queue_total"]),
+        _queue_html(data["queue"], data["queue_total"], data["triage_total"]),
+        _mini_queue_html(
+            "triage-queue", "Триаж-очередь", data["triage"], data["triage_total"]
+        ),
+        _mini_queue_html(
+            "draft-queue", "Готовы к черновику", data["draft"], data["draft_total"]
+        ),
         _listings_html(data),
     ]
     if data["listings"]:
@@ -227,6 +399,10 @@ def _summary_html(data: dict) -> str:
     kpis = (
         ("листингов", report["listings_total"], ""),
         ("extra-fit", report["extra_fit_listings"], ""),
+        ("с fit", data["fit_count"], ""),
+        ("в триаже", data["triage_total"], "listing_ids в pending jobs kind='triage'"),
+        ("к черновику", data["draft_total"],
+         "allow/extra_fit, review new/triaged, без proposal/response"),
         ("откликов", report["responses_total"], ""),
         ("связей дублей", report["duplicate_links"], ""),
         ("событий", sum(events.values()), events_detail or "нет"),
@@ -235,17 +411,20 @@ def _summary_html(data: dict) -> str:
     for label, value, detail in kpis:
         title_attr = f' title="{_e(detail)}"' if detail else ""
         kpi_parts.append(
-            f'<span class="kpi"{title_attr}><b>{value}</b><span>{_e(label)}</span></span>'
+            f'<span class="kpi"{title_attr}><b>{_kpi_value(value)}</b>'
+            f"<span>{_e(label)}</span></span>"
         )
     groups = (
         ("По источникам", sorted(report["listings_by_source"].items())),
         ("По review", _ordered(report["listings_by_review"], _REVIEW_ORDER)),
         ("По state", _ordered(report["listings_by_state"], _STATE_ORDER)),
+        ("По sendability", data["sendability"]),
         ("Отклики по статусам", _ordered(report["responses_by_status"], _RESPONSE_ORDER)),
     )
     group_html = "".join(
         f'<div><h3>{_e(title)}</h3><p class="chips">{_chips(counts)}</p></div>'
         for title, counts in groups
+        if counts
     )
     return (
         '<section id="summary" aria-label="Сводка"><h2>Сводка</h2>'
@@ -302,10 +481,11 @@ def _sources_html(sources: list | None) -> str:
     )
 
 
-def _queue_html(queue: list | None, total: int) -> str:
+def _queue_html(queue: list | None, total: int, triage_total: int) -> str:
     head = (
         '<section id="queue" aria-label="Очередь деталей">'
-        f'<h2>Очередь деталей <span class="count">{total}</span></h2>'
+        f'<h2>Очередь деталей <span class="count">{total}</span>'
+        f'<span class="muted"> · триаж: {triage_total}</span></h2>'
     )
     if queue is None:
         return head + '<p class="empty">Таблица job отсутствует — старая схема.</p></section>'
@@ -345,6 +525,52 @@ def _queue_html(queue: list | None, total: int) -> str:
     )
 
 
+def _mini_queue_html(section_id: str, title: str, rows: list | None, total) -> str:
+    """Shared table for the triage and draft queues: listing fields + decision."""
+    head = (
+        f'<section id="{_e(section_id)}" aria-label="{_e(title)}">'
+        f'<h2>{_e(title)} <span class="count">{_kpi_value(total)}</span></h2>'
+    )
+    if rows is None:
+        return head + '<p class="empty">Нет данных на этой схеме базы.</p></section>'
+    if not rows:
+        return head + '<p class="empty">Пусто.</p></section>'
+    header = (
+        "<tr><th>Источник / ID</th><th>Заголовок</th><th>Вертикаль</th><th>Fit</th>"
+        "<th>Отправка</th><th>Приоритет</th><th>Решение</th></tr>"
+    )
+    more = (
+        f'<p class="muted">Показаны первые {len(rows)} из {total}.</p>'
+        if total is not None and total > len(rows) else ""
+    )
+    return (
+        head + '<div class="table-wrap"><table><thead>' + header + "</thead><tbody>"
+        + "".join(_mini_queue_row(row) for row in rows)
+        + "</tbody></table></div>" + more + "</section>"
+    )
+
+
+def _mini_queue_row(row: dict) -> str:
+    url = str(row["url"]) if _is_url(row["url"]) else ""
+    parts = [str(x) for x in (row.get("source"), row.get("external_id")) if x]
+    id_text = "/".join(parts) if parts else _DASH
+    id_html = (
+        f'<a href="{_e(url)}" target="_blank" rel="noopener">{_e(id_text)}</a>'
+        if url else _e(id_text)
+    )
+    title = str(row.get("title") or "")
+    return (
+        f'<tr><td class="id">{id_html}</td>'
+        f'<td class="title" title="{_e(title)}">'
+        f"{_e(_clip(title)) if title else _DASH}</td>"
+        f"<td>{_show(row.get('vertical'))}</td>"
+        f"<td>{_show(row.get('fit'))}</td>"
+        f"<td>{_sendability_cell(row.get('sendability'))}</td>"
+        f"<td>{_show(row.get('priority'))}</td>"
+        f"<td>{_show(row.get('decision'))}</td></tr>"
+    )
+
+
 def _options(values: list, all_label: str, empty_label: str) -> str:
     parts = [f'<option value="all">{_e(all_label)}</option>']
     for value in values:
@@ -376,6 +602,19 @@ def _listings_html(data: dict) -> str:
         f"{_options(source_values, 'все источники', '')}</select>"
         '<select id="f-vertical" aria-label="Вертикаль">'
         f"{_options(verticals, 'все вертикали', '(без вертикали)')}</select>"
+        '<select id="f-send" aria-label="Отправка">'
+        '<option value="all">отправка: любая</option>'
+        '<option value="free">бесплатно</option>'
+        '<option value="paid">платно</option>'
+        '<option value="unknown">?</option>'
+        '<option value="inaccessible">недоступно</option>'
+        "</select>"
+        '<select id="f-prio" aria-label="Приоритет">'
+        '<option value="all">приоритет: любой</option>'
+        '<option value="5">5</option><option value="4">4</option>'
+        '<option value="3">3</option><option value="2">2</option>'
+        '<option value="1">1</option>'
+        "</select>"
         '<select id="f-review" aria-label="Review">'
         f"{_options(review_values, 'все review', '')}</select>"
         '<select id="f-state" aria-label="State">'
@@ -386,8 +625,9 @@ def _listings_html(data: dict) -> str:
     )
     header = (
         "<tr><th>Источник / ID</th><th>Заголовок</th><th>Бюджет</th>"
-        '<th>Вертикаль</th><th title="extra-fit">★</th><th>state</th><th>review</th>'
-        "<th>Ответ</th><th>Связи</th><th>Увиден</th></tr>"
+        "<th>Вертикаль</th>"
+        '<th title="extra-fit">★</th><th>Fit</th><th>Отправка</th><th>Приоритет</th>'
+        "<th>state</th><th>review</th><th>Ответ</th><th>Связи</th><th>Увиден</th></tr>"
     )
     rows = "".join(_listing_row(l) for l in listings)
     return (
@@ -408,10 +648,13 @@ def _listing_row(l: dict) -> str:
     title = str(l["title"] or "")
     search = html.escape(f"{title} {l['external_id']}".strip().lower(), quote=True)
     star = '<td class="star" title="extra-fit">★</td>' if l["extra_fit"] else "<td></td>"
+    priority = l.get("priority")
     return (
         f'<tr data-row data-source="{_e(l["source"])}"'
         f' data-vertical="{_e(l["vertical"] or "")}"'
         f' data-review="{_e(l["review_state"])}" data-state="{_e(l["state"])}"'
+        f' data-send="{_e(l.get("sendability") or "")}"'
+        f' data-priority="{_e("" if priority is None else priority)}"'
         f' data-extra="{int(bool(l["extra_fit"]))}" data-search="{search}"'
         f' title="id {l["id"]} · опубликован: {_e(l["published_at"] or "—")}'
         f' · создан: {_e(l["created_at"] or "—")}">'
@@ -421,6 +664,9 @@ def _listing_row(l: dict) -> str:
         f"<td>{_show(l['budget_text'])}</td>"
         f"<td>{_show(l['vertical'])}</td>"
         f"{star}"
+        f"<td>{_show(l.get('fit'))}</td>"
+        f"<td>{_sendability_cell(l.get('sendability'))}</td>"
+        f"<td>{_show(priority)}</td>"
         f"<td>{_e(l['state'])}</td>"
         f"<td>{_e(l['review_state'])}</td>"
         f"<td>{_show(l['response_status'])}</td>"
@@ -544,12 +790,17 @@ _SCRIPT = """
     document.querySelectorAll("#listing-rows tr")
   );
   var counter = document.getElementById("row-count");
-  var ids = ["f-search", "f-source", "f-vertical", "f-review", "f-state", "f-extra"];
+  var ids = [
+    "f-search", "f-source", "f-vertical", "f-send", "f-prio",
+    "f-review", "f-state", "f-extra"
+  ];
   function value(id) { return document.getElementById(id).value; }
   function apply() {
     var query = value("f-search").trim().toLowerCase();
     var source = value("f-source");
     var vertical = value("f-vertical");
+    var send = value("f-send");
+    var prio = value("f-prio");
     var review = value("f-review");
     var state = value("f-state");
     var extra = document.getElementById("f-extra").checked;
@@ -559,6 +810,8 @@ _SCRIPT = """
       var visible = (!query || d.search.indexOf(query) !== -1)
         && (source === "all" || d.source === source)
         && (vertical === "all" || d.vertical === vertical)
+        && (send === "all" || d.send === send)
+        && (prio === "all" || d.priority === prio)
         && (review === "all" || d.review === review)
         && (state === "all" || d.state === state)
         && (!extra || d.extra === "1");

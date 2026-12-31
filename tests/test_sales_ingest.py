@@ -245,7 +245,7 @@ def test_norm_title_and_title_key():
 
 def test_migration_002_adds_url_key_and_source_state(tmp_path):
     conn = db.connect(str(tmp_path / "s.db"))
-    assert db.apply_migrations(conn) == ["001_init", "002_ingest"]
+    assert db.apply_migrations(conn) == ["001_init", "002_ingest", "003_triage"]
     assert "url_key" in {row["name"] for row in conn.execute("PRAGMA table_info(listing)")}
     indexed = {col["name"]
                for row in conn.execute("PRAGMA index_list(listing)")

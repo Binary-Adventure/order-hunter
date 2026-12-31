@@ -18,7 +18,7 @@ from pathlib import Path
 from sales_os.db import utc_now
 from sales_os.normalize import parse_listing_url as _norm_url
 from sales_os.normalize import title_key as _title_key
-from sales_os.policy import Policy, classify, is_extra_fit
+from sales_os.policy import Policy
 from sales_os.service import (
     add_response,
     add_sighting,
@@ -26,6 +26,7 @@ from sales_os.service import (
     get_or_create_opportunity,
     record_event,
 )
+from sales_os.triage import assess_all
 
 _PLATFORM_CHANNELS = (
     ("kwork", "kwork"),
@@ -62,10 +63,6 @@ def _stamp(value) -> str:
     if dt.tzinfo is not None:
         dt = dt.astimezone(UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _classify_text(policy: Policy, title, text="", note="") -> str | None:
-    return classify(policy, " ".join(part for part in (title, text, note) if part))
 
 
 def _platform_channel(platform: str | None) -> str:
@@ -508,41 +505,10 @@ _SOURCES = (
 
 
 def apply_policy_and_duplicates(conn: sqlite3.Connection, policy: Policy) -> dict:
-    """Final stage: classify every listing, store policy assessments, link cross-posts."""
-    stats = {"classified": 0, "extra_fit": 0, "reassessed": 0,
-             "cross_post_groups": 0, "duplicate_links": 0}
-    rows = conn.execute(
-        "SELECT id, title, text, note, review_state FROM listing").fetchall()
-    for row in rows:
-        key = _classify_text(policy, row["title"], row["text"], row["note"])
-        if not key:
-            continue
-        stats["classified"] += 1
-        extra = is_extra_fit(policy, key)
-        if extra:
-            stats["extra_fit"] += 1
-        conn.execute(
-            "UPDATE listing SET vertical = ?, extra_fit = ?, policy_version = ?, updated_at = ? "
-            "WHERE id = ?",
-            (key, 1 if extra else 0, policy.version, utc_now(), row["id"]))
-        conn.execute(
-            "INSERT OR IGNORE INTO assessment "
-            "(listing_id, policy_version, vertical, decision, fit, allowed_to_respond, "
-            "acceptance_template_required, review_required, reason_codes, notes, source, created_at) "
-            "VALUES (?, ?, ?, ?, NULL, 1, ?, ?, ?, NULL, 'policy', ?)",
-            (row["id"], policy.version, key, "extra_fit" if extra else "allow",
-             1 if extra else 0, 1 if extra else 0,
-             json.dumps([f"policy:{policy.version}"]), utc_now()))
-        record_event(conn, "listing", row["id"], "assessed", utc_now(),
-                     policy_version=policy.version,
-                     dedupe_key=f"policy:{policy.version}:assessed:{row['id']}")
-        if extra and row["review_state"] == "skipped":
-            # a skipped order the new policy wants: flagged for manual review, never auto-unskipped
-            stats["reassessed"] += 1
-            record_event(conn, "listing", row["id"], "reassessed", utc_now(),
-                         data={"vertical": key, "previous": "skipped"},
-                         policy_version=policy.version,
-                         dedupe_key=f"policy:{policy.version}:reassessed:{row['id']}")
+    """Final stage: deterministic triage of every listing, then link cross-posts."""
+    stats = assess_all(conn, policy)
+    stats["cross_post_groups"] = 0
+    stats["duplicate_links"] = 0
     groups: dict[str, list[tuple[int, str, str]]] = {}
     for row in conn.execute("SELECT id, source, title FROM listing ORDER BY id").fetchall():
         key = _title_key(row["title"])

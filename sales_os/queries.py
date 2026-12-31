@@ -1,4 +1,4 @@
-"""Read-only queries: pipeline report, listing view, source health, detail queue."""
+"""Read-only queries: pipeline report, listing view, source health, queues."""
 
 import json
 import sqlite3
@@ -6,6 +6,17 @@ import sqlite3
 
 def _group(conn: sqlite3.Connection, sql: str) -> dict:
     return {row[0]: row[1] for row in conn.execute(sql)}
+
+
+def _reason_codes(raw) -> list:
+    """Assessment reason_codes JSON as a list; missing, broken or non-list JSON -> []."""
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
 
 
 # A sent offer is proven by a 'sent' event on either entity: the service layer
@@ -160,3 +171,49 @@ def detail_queue(conn: sqlite3.Connection, status: str = "pending") -> list[dict
             "review_state": row["review_state"],
         })
     return rows
+
+
+def triage_queue(conn: sqlite3.Connection, limit: int = 200) -> list[dict]:
+    """Listings awaiting a human triage call: the policy assessment at the
+    listing's current policy version says ambiguous or extra_fit, the listing
+    is still unreviewed, no agent assessment exists yet and nothing was sent."""
+    rows = conn.execute(
+        "SELECT l.id AS listing_id, l.source, l.external_id, l.url, l.title, l.text,"
+        " l.budget_text, l.state, l.review_state, l.vertical, l.extra_fit, l.fit,"
+        " l.sendability, l.priority, a.decision, a.reason_codes, l.published_at, l.created_at"
+        " FROM listing l"
+        " JOIN assessment a ON a.listing_id = l.id AND a.source = 'policy'"
+        "  AND a.policy_version = l.policy_version"
+        " WHERE a.decision IN ('ambiguous', 'extra_fit')"
+        " AND l.review_state IN ('new', 'needs_detail')"
+        " AND NOT EXISTS (SELECT 1 FROM assessment ag WHERE ag.listing_id = l.id"
+        "  AND ag.source = 'agent' AND ag.policy_version = l.policy_version)"
+        " AND NOT EXISTS (SELECT 1 FROM response r WHERE r.listing_id = l.id)"
+        " ORDER BY COALESCE(l.priority, 0) DESC, l.id LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [{**dict(row), "reason_codes": _reason_codes(row["reason_codes"])} for row in rows]
+
+
+def draft_queue(conn: sqlite3.Connection, limit: int = 200) -> list[dict]:
+    """Listings ready for a proposal draft: the latest assessment at the listing's
+    policy version (agent beats policy) says allow, or extra_fit already triaged;
+    no proposal and no response exist yet."""
+    rows = conn.execute(
+        "SELECT l.id AS listing_id, l.source, l.external_id, l.url, l.title, l.text,"
+        " l.budget_text, l.state, l.review_state, a.vertical AS vertical, a.fit AS fit,"
+        " a.sendability AS sendability, a.priority AS priority, l.policy_version,"
+        " a.decision, a.reason_codes"
+        " FROM listing l"
+        " JOIN assessment a ON a.id = ("
+        "  SELECT a2.id FROM assessment a2 WHERE a2.listing_id = l.id"
+        "  AND a2.policy_version = l.policy_version"
+        "  ORDER BY CASE a2.source WHEN 'agent' THEN 0 ELSE 1 END, a2.id DESC LIMIT 1)"
+        " WHERE ((a.decision = 'allow' AND l.review_state IN ('new', 'triaged'))"
+        "  OR (a.decision = 'extra_fit' AND l.review_state = 'triaged'))"
+        " AND NOT EXISTS (SELECT 1 FROM proposal p WHERE p.listing_id = l.id)"
+        " AND NOT EXISTS (SELECT 1 FROM response r WHERE r.listing_id = l.id)"
+        " ORDER BY COALESCE(l.priority, 0) DESC, l.id LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [{**dict(row), "reason_codes": _reason_codes(row["reason_codes"])} for row in rows]

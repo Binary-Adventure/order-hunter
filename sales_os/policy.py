@@ -9,6 +9,9 @@ import tomllib
 from dataclasses import dataclass
 from functools import cache
 
+# Canonical sendability values, shared with sales_os.triage (re-exported there).
+SENDABILITIES = ("free", "paid", "unknown", "inaccessible")
+
 
 @dataclass(frozen=True)
 class Vertical:
@@ -28,6 +31,7 @@ class Policy:
     rules: dict
     hard_stops: tuple[str, ...]
     verticals: tuple[Vertical, ...]
+    sendability: dict[str, str]
 
 
 _VERTICAL_KEYS = (
@@ -120,7 +124,18 @@ def load_policy(path: str) -> Policy:
             raise ValueError(f"{path}: duplicate vertical key: {vert.key}")
         seen.add(vert.key)
         verticals.append(vert)
-    return Policy(version=version, rules=rules, hard_stops=tuple(stops), verticals=tuple(verticals))
+    sendability = raw.get("sendability")
+    if sendability is None:
+        sendability = {}
+    if not isinstance(sendability, dict):
+        # tests expect ValueError for a malformed policy file, not TypeError
+        raise ValueError(f"{path}: [sendability] must be a table")  # noqa: TRY004
+    for name, value in sendability.items():
+        if value not in SENDABILITIES:
+            raise ValueError(
+                f"{path}: [sendability].{name} must be one of: {', '.join(SENDABILITIES)}")
+    return Policy(version=version, rules=rules, hard_stops=tuple(stops),
+                  verticals=tuple(verticals), sendability=sendability)
 
 
 @cache
@@ -156,3 +171,8 @@ def classify(policy: Policy, text: str) -> str | None:
 def is_extra_fit(policy: Policy, key: str) -> bool:
     """True when the vertical exists and is not core (new-territory extra fit)."""
     return any(v.key == key and not v.core for v in policy.verticals)
+
+
+def sendability_for(policy: Policy, source: str) -> str:
+    """Sendability of a source under the policy; sources without a row are 'unknown'."""
+    return policy.sendability.get(source, "unknown")

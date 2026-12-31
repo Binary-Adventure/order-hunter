@@ -1,4 +1,4 @@
-"""Sales OS CLI: init, import, ingest, report, show, health, queue, viewer."""
+"""Sales OS CLI: init, import, ingest, report, show, health, queue, viewer, agent jobs."""
 
 import argparse
 import json
@@ -6,13 +6,13 @@ import sys
 import tomllib
 from pathlib import Path
 
-from sales_os import db, importer, ingest, queries, viewer
+from sales_os import agents, db, importer, ingest, queries, viewer
 from sales_os.policy import load_policy
 
 ROOT = Path(__file__).resolve().parent.parent  # the order-hunter repo root
 _TOOLS = ROOT.parent / "_tools" / "orders"
 DEFAULT_DB = ROOT / "data" / "sales.db"
-DEFAULT_POLICY = ROOT / "policies" / "sales-2026-12-30.toml"
+DEFAULT_POLICY = ROOT / "policies" / "sales-2026-12-31.toml"
 
 _IMPORT_SOURCES = (
     ("hunter_db", "--hunter-db", ROOT / "data" / "hunter.db"),
@@ -104,6 +104,63 @@ def main(argv: list[str] | None = None) -> int:
     board.add_argument("--out", default=None,
                        help=f"default: {DEFAULT_DB.parent / 'board.html'}")
 
+    reassess = sub.add_parser("reassess", help="re-run policy assessment and duplicate linking")
+    reassess.add_argument("--db", default=str(DEFAULT_DB))
+    reassess.add_argument("--policy", default=str(DEFAULT_POLICY))
+    reassess.add_argument("--json", action="store_true", help="print the stats as JSON")
+
+    tqueue = sub.add_parser("triage-queue", help="listings awaiting agent triage")
+    tqueue.add_argument("--db", default=str(DEFAULT_DB))
+    tqueue.add_argument("--json", action="store_true")
+    tqueue.add_argument("--limit", type=int, default=50)
+
+    dqueue = sub.add_parser("draft-queue", help="listings an agent may draft a proposal for")
+    dqueue.add_argument("--db", default=str(DEFAULT_DB))
+    dqueue.add_argument("--json", action="store_true")
+    dqueue.add_argument("--limit", type=int, default=50)
+
+    batch = sub.add_parser("batch-triage", help="cut the triage queue into pending jobs")
+    batch.add_argument("--db", default=str(DEFAULT_DB))
+    batch.add_argument("--policy", default=str(DEFAULT_POLICY))
+    batch.add_argument("--size", type=int, default=agents.DEFAULT_BATCH_SIZE)
+    batch.add_argument("--limit", type=int, default=None,
+                       help="max listings to batch in this call")
+    batch.add_argument("--json", action="store_true")
+
+    work = sub.add_parser("work", help="claim one work batch as JSON for an agent")
+    work.add_argument("--db", default=str(DEFAULT_DB))
+    work.add_argument("--policy", default=str(DEFAULT_POLICY))
+    work.add_argument("--kind", choices=("triage", "detail"), default="triage")
+    work.add_argument("--limit", type=int, default=agents.DEFAULT_BATCH_SIZE)
+
+    submit = sub.add_parser("submit-assessment", help="submit agent assessments for a triage job")
+    submit.add_argument("--db", default=str(DEFAULT_DB))
+    submit.add_argument("--policy", default=str(DEFAULT_POLICY))
+    submit.add_argument("--job", type=int, required=True)
+    submit.add_argument("--file", required=True, help="JSON results, '-' for stdin")
+
+    complete = sub.add_parser("complete-job", help="mark a triage job done after its assessments")
+    complete.add_argument("--db", default=str(DEFAULT_DB))
+    complete.add_argument("--job", type=int, required=True)
+    complete.add_argument("--json", action="store_true")
+
+    sdetail = sub.add_parser("submit-detail", help="submit fetched detail for one detail job")
+    sdetail.add_argument("--db", default=str(DEFAULT_DB))
+    sdetail.add_argument("--job", type=int, required=True)
+    sdetail.add_argument("--file", required=True, help="JSON object, '-' for stdin")
+
+    fjob = sub.add_parser("fail-job", help="requeue or fail a job after an agent error")
+    fjob.add_argument("--db", default=str(DEFAULT_DB))
+    fjob.add_argument("--job", type=int, required=True)
+    fjob.add_argument("--error", default="")
+    fjob.add_argument("--json", action="store_true")
+
+    sprop = sub.add_parser("save-proposal", help="store one proposal version for a listing")
+    sprop.add_argument("--db", default=str(DEFAULT_DB))
+    sprop.add_argument("--policy", default=str(DEFAULT_POLICY))
+    sprop.add_argument("--listing-id", type=int, required=True)
+    sprop.add_argument("--file", required=True, help="JSON payload, '-' for stdin")
+
     args = p.parse_args(argv)
     try:
         return _run(args)
@@ -143,6 +200,26 @@ def _run(args: argparse.Namespace) -> int:
         return _cmd_queue(args)
     if args.cmd == "viewer":
         return _cmd_viewer(args)
+    if args.cmd == "reassess":
+        return _cmd_reassess(args)
+    if args.cmd == "triage-queue":
+        return _cmd_triage_queue(args)
+    if args.cmd == "draft-queue":
+        return _cmd_draft_queue(args)
+    if args.cmd == "batch-triage":
+        return _cmd_batch_triage(args)
+    if args.cmd == "work":
+        return _cmd_work(args)
+    if args.cmd == "submit-assessment":
+        return _cmd_submit_assessment(args)
+    if args.cmd == "complete-job":
+        return _cmd_complete_job(args)
+    if args.cmd == "submit-detail":
+        return _cmd_submit_detail(args)
+    if args.cmd == "fail-job":
+        return _cmd_fail_job(args)
+    if args.cmd == "save-proposal":
+        return _cmd_save_proposal(args)
     raise ValueError(f"unknown command: {args.cmd}")
 
 
@@ -282,6 +359,195 @@ def _cmd_viewer(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     print(f"wrote {out} ({count} listings)")
+    return 0
+
+
+def _read_json_input(path: str):
+    """A JSON document from stdin ('-') or a file; shape checks stay with the caller."""
+    if path == "-":
+        return json.load(sys.stdin)
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _cmd_reassess(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        pol = load_policy(args.policy)
+        stats = importer.apply_policy_and_duplicates(conn, pol)
+        conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0
+    print(f"classified={stats.get('classified', 0)} extra_fit={stats.get('extra_fit', 0)} "
+          f"ambiguous={stats.get('ambiguous', 0)} skip={stats.get('skip', 0)} "
+          f"reassessed={stats.get('reassessed', 0)} "
+          f"reassessed_open={stats.get('reassessed_open', 0)} "
+          f"links={stats.get('duplicate_links', 0)}")
+    return 0
+
+
+def _cmd_triage_queue(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        rows = queries.triage_queue(conn, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+        return 0
+    for row in rows:
+        print(f"{row['listing_id']} {row['decision']} {row['review_state']} "
+              f"{row['source']}/{row['external_id']} "
+              f"[{' '.join(row.get('reason_codes') or [])}] "
+              f"{row.get('title') or '-'} {row.get('url') or ''}")
+    return 0
+
+
+def _cmd_draft_queue(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        rows = queries.draft_queue(conn, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+        return 0
+    for row in rows:
+        print(f"{row['listing_id']} {row['decision']} fit={row.get('fit')} "
+              f"{row['review_state']} {row['source']}/{row['external_id']} "
+              f"{row.get('title') or '-'} {row.get('url') or ''}")
+    return 0
+
+
+def _cmd_batch_triage(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        pol = load_policy(args.policy)
+        batches = agents.create_triage_batches(conn, pol, size=args.size, limit=args.limit)
+        conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(batches, ensure_ascii=False, indent=2))
+        return 0
+    for batch in batches:
+        print(f"{batch['job_id']}: {batch['size']} ids")
+    return 0
+
+
+def _cmd_work(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy) if args.kind == "triage" else None
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        batch = agents.claim_work_batch(conn, args.kind, policy=pol, limit=args.limit)
+        conn.commit()
+    finally:
+        conn.close()
+    if batch is None:
+        print('{"items": []}')
+        return 0
+    print(json.dumps(batch, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def _cmd_submit_assessment(args: argparse.Namespace) -> int:
+    data = _read_json_input(args.file)
+    if isinstance(data, dict):
+        data = data.get("results")
+    if not isinstance(data, list):
+        raise agents.ValidationError('--file must be a JSON list of results, '
+                                     'or {"results": [...]}')
+    conn = db.connect(args.db)
+    listing_ids: list[int] = []
+    try:
+        db.apply_migrations(conn)
+        pol = load_policy(args.policy)
+        for i, item in enumerate(data):
+            if not isinstance(item, dict):
+                raise agents.ValidationError(f"result {i} is not a JSON object")
+            listing_id = item.pop("listing_id", None)
+            if isinstance(listing_id, bool) or not isinstance(listing_id, int):
+                raise agents.ValidationError(f"result {i}: listing_id must be an integer")
+            agents.submit_assessment(conn, args.job, listing_id, item, policy=pol)
+            listing_ids.append(listing_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()  # a bad result must not leave earlier items half-applied
+        raise
+    finally:
+        conn.close()
+    print(json.dumps({"submitted": len(listing_ids), "listing_ids": listing_ids},
+                     ensure_ascii=False))
+    return 0
+
+
+def _cmd_complete_job(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        result = agents.complete_job(conn, args.job)
+        conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"job {result['job_id']}: {result['status']}, "
+              f"processed {result['processed']}")
+    return 0
+
+
+def _cmd_submit_detail(args: argparse.Namespace) -> int:
+    result = _read_json_input(args.file)
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        done = agents.submit_detail(conn, args.job, result)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    print(json.dumps(done, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_fail_job(args: argparse.Namespace) -> int:
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        result = agents.fail_job(conn, args.job, error=args.error or "")
+        conn.commit()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"job {result['job_id']}: {result['status']}, "
+              f"attempts {result['attempts']}")
+    return 0
+
+
+def _cmd_save_proposal(args: argparse.Namespace) -> int:
+    payload = _read_json_input(args.file)
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        pol = load_policy(args.policy)
+        saved = agents.save_proposal(conn, args.listing_id, payload, policy=pol)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    print(json.dumps(saved, ensure_ascii=False, indent=2, default=str))
     return 0
 
 
