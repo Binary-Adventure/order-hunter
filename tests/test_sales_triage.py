@@ -122,7 +122,7 @@ def test_policy_sendability_table_values_are_validated(tmp_path):
 
 def test_migration_003_adds_triage_columns_and_job_index(tmp_path):
     conn = db.connect(str(tmp_path / "s.db"))
-    assert db.apply_migrations(conn) == ["001_init", "002_ingest", "003_triage"]
+    assert db.apply_migrations(conn) == ["001_init", "002_ingest", "003_triage", "004_assist"]
     assert db.apply_migrations(conn) == []  # idempotent
 
     listing = _columns(conn, "listing")

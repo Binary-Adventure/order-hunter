@@ -6,11 +6,15 @@ load_policy refuses anything that weakens the safety rules.
 
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 
 # Canonical sendability values, shared with sales_os.triage (re-exported there).
 SENDABILITIES = ("free", "paid", "unknown", "inaccessible")
+
+# Send rollout modes (MVP-3): shadow watches, assist prepares a packet a human
+# clicks, execute lets the automation send on its own behind the same policy.
+AUTOMATION_MODES = ("shadow", "assist", "execute")
 
 
 @dataclass(frozen=True)
@@ -26,12 +30,26 @@ class Vertical:
 
 
 @dataclass(frozen=True)
+class Automation:
+    """The [automation] table; every field has the assist-safe default."""
+
+    mode: str = "assist"
+    auto_send_enabled: bool = False
+    alert_chat_id: str = "-5597335125"
+    followup_exchange_hours: int = 20
+    followup_hh_working_days: int = 2
+    max_followups: int = 2
+    stale_send_minutes: int = 15
+
+
+@dataclass(frozen=True)
 class Policy:
     version: str
     rules: dict
     hard_stops: tuple[str, ...]
     verticals: tuple[Vertical, ...]
     sendability: dict[str, str]
+    automation: Automation = field(default_factory=Automation)
 
 
 _VERTICAL_KEYS = (
@@ -88,6 +106,48 @@ def _vertical(v: dict, index: int, path: str) -> Vertical:
     )
 
 
+def _automation(raw: dict, path: str) -> Automation:
+    """Validated [automation] table; a missing table keeps the safe defaults."""
+    table = raw.get("automation")
+    if table is None:
+        return Automation()
+    where = f"{path}: [automation]"
+    if not isinstance(table, dict):
+        # tests expect ValueError for a malformed policy file, not TypeError
+        raise ValueError(f"{where} must be a table")  # noqa: TRY004
+    defaults = Automation()
+
+    def _int(key: str, low: int, high: int | None = None) -> int:
+        value = table.get(key, getattr(defaults, key))
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{where}: {key} must be an integer")  # noqa: TRY004
+        if value < low or (high is not None and value > high):
+            bound = f"{low}..{high}" if high is not None else f">= {low}"
+            raise ValueError(f"{where}: {key} must be an integer {bound}")
+        return value
+
+    mode = table.get("mode", defaults.mode)
+    if mode not in AUTOMATION_MODES:
+        raise ValueError(f"{where}: mode must be one of: {', '.join(AUTOMATION_MODES)}")
+    auto_send = table.get("auto_send_enabled", defaults.auto_send_enabled)
+    if not isinstance(auto_send, bool):
+        raise ValueError(f"{where}: auto_send_enabled must be a boolean")  # noqa: TRY004
+    if auto_send and mode != "execute":
+        raise ValueError(f"{where}: auto_send_enabled requires mode = 'execute'")
+    chat_id = table.get("alert_chat_id", defaults.alert_chat_id)
+    if not isinstance(chat_id, str) or not chat_id:
+        raise ValueError(f"{where}: alert_chat_id must be a non-empty string")
+    return Automation(
+        mode=mode,
+        auto_send_enabled=auto_send,
+        alert_chat_id=chat_id,
+        followup_exchange_hours=_int("followup_exchange_hours", 18, 24),
+        followup_hh_working_days=_int("followup_hh_working_days", 1, 3),
+        max_followups=_int("max_followups", 1, 2),
+        stale_send_minutes=_int("stale_send_minutes", 1),
+    )
+
+
 def load_policy(path: str) -> Policy:
     """Load and validate a policy TOML; ValueError on any unsafe or malformed input."""
     with open(path, "rb") as f:
@@ -135,7 +195,8 @@ def load_policy(path: str) -> Policy:
             raise ValueError(
                 f"{path}: [sendability].{name} must be one of: {', '.join(SENDABILITIES)}")
     return Policy(version=version, rules=rules, hard_stops=tuple(stops),
-                  verticals=tuple(verticals), sendability=sendability)
+                  verticals=tuple(verticals), sendability=sendability,
+                  automation=_automation(raw, path))
 
 
 @cache

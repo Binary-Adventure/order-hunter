@@ -1,4 +1,5 @@
-"""Sales OS CLI: init, import, ingest, report, show, health, queue, viewer, agent jobs."""
+"""Sales OS CLI: init, import, ingest, report, show, health, queue, viewer, agent
+jobs, sends, follow-ups, alerts, metrics."""
 
 import argparse
 import json
@@ -6,7 +7,17 @@ import sys
 import tomllib
 from pathlib import Path
 
-from sales_os import agents, db, importer, ingest, queries, viewer
+from sales_os import (
+    agents,
+    alerts,
+    db,
+    executor,
+    followups,
+    importer,
+    ingest,
+    queries,
+    viewer,
+)
 from sales_os.policy import load_policy
 
 ROOT = Path(__file__).resolve().parent.parent  # the order-hunter repo root
@@ -161,6 +172,117 @@ def main(argv: list[str] | None = None) -> int:
     sprop.add_argument("--listing-id", type=int, required=True)
     sprop.add_argument("--file", required=True, help="JSON payload, '-' for stdin")
 
+    guard = sub.add_parser("send-guard", help="policy guard verdict for one listing")
+    guard.add_argument("--db", default=str(DEFAULT_DB))
+    guard.add_argument("--policy", default=str(DEFAULT_POLICY))
+    guard.add_argument("--listing-id", type=int, required=True)
+    guard.add_argument("--json", action="store_true")
+
+    psend = sub.add_parser("prepare-send",
+                           help="build an assisted send packet for a listing")
+    psend.add_argument("--db", default=str(DEFAULT_DB))
+    psend.add_argument("--policy", default=str(DEFAULT_POLICY))
+    psend.add_argument("--listing-id", type=int, required=True)
+    psend.add_argument("--proposal-id", type=int, default=None)
+
+    bsend = sub.add_parser("begin-send", help="claim a send with a unique send key")
+    bsend.add_argument("--db", default=str(DEFAULT_DB))
+    bsend.add_argument("--policy", default=str(DEFAULT_POLICY))
+    bsend.add_argument("--listing-id", type=int, required=True)
+    bsend.add_argument("--send-key", required=True)
+
+    msent = sub.add_parser("mark-sent", help="confirm a send with an operator receipt")
+    msent.add_argument("--db", default=str(DEFAULT_DB))
+    msent.add_argument("--policy", default=str(DEFAULT_POLICY))
+    msent.add_argument("--listing-id", type=int, required=True)
+    msent.add_argument("--send-key", required=True)
+    msent.add_argument("--receipt", required=True)
+
+    mfailed = sub.add_parser("mark-failed", help="record a failed send attempt")
+    mfailed.add_argument("--db", default=str(DEFAULT_DB))
+    mfailed.add_argument("--listing-id", type=int, required=True)
+    mfailed.add_argument("--send-key", required=True)
+    mfailed.add_argument("--reason", required=True)
+
+    munknown = sub.add_parser("mark-unknown", help="record an unknown send result")
+    munknown.add_argument("--db", default=str(DEFAULT_DB))
+    munknown.add_argument("--listing-id", type=int, required=True)
+    munknown.add_argument("--send-key", required=True)
+    munknown.add_argument("--reason", default="")
+
+    rec = sub.add_parser("reconcile", help="list or resolve stale sends")
+    rec.add_argument("--db", default=str(DEFAULT_DB))
+    rec.add_argument("--policy", default=str(DEFAULT_POLICY))
+    rec.add_argument("--list", action="store_true", help="only list stale sends")
+    rec.add_argument("--listing-id", type=int, default=None)
+    rec.add_argument("--as", dest="resolution", choices=("sent", "failed"),
+                     default=None, help="resolve the stale send as sent or failed")
+    rec.add_argument("--receipt", default=None)
+    rec.add_argument("--reason", default=None)
+    rec.add_argument("--json", action="store_true")
+
+    auto = sub.add_parser("auto-send", help="one auto-send scheduler tick")
+    auto.add_argument("--db", default=str(DEFAULT_DB))
+    auto.add_argument("--policy", default=str(DEFAULT_POLICY))
+    auto.add_argument("--execute", action="store_true",
+                     help="really send; without it the tick is a dry run")
+    auto.add_argument("--limit", type=int, default=None)
+    auto.add_argument("--executor-cmd", default=None,
+                     help="command that performs one send; required with --execute")
+    auto.add_argument("--json", action="store_true")
+
+    flist = sub.add_parser("followups", help="follow-ups due now")
+    flist.add_argument("--db", default=str(DEFAULT_DB))
+    flist.add_argument("--json", action="store_true")
+    flist.add_argument("--limit", type=int, default=50)
+
+    frun = sub.add_parser("followup-run",
+                          help="queue reminder alerts for due follow-ups")
+    frun.add_argument("--db", default=str(DEFAULT_DB))
+    frun.add_argument("--policy", default=str(DEFAULT_POLICY))
+    frun.add_argument("--json", action="store_true")
+    frun.add_argument("--limit", type=int, default=100)
+
+    fsent = sub.add_parser("followup-sent",
+                           help="mark a follow-up sent and chain the next attempt")
+    fsent.add_argument("--db", default=str(DEFAULT_DB))
+    fsent.add_argument("--policy", default=str(DEFAULT_POLICY))
+    fsent.add_argument("--id", type=int, required=True, help="follow-up id")
+    fsent.add_argument("--json", action="store_true")
+
+    rreply = sub.add_parser("record-reply", help="a client replied to a response")
+    rreply.add_argument("--db", default=str(DEFAULT_DB))
+    rreply.add_argument("--policy", default=None)
+    rreply.add_argument("--listing-id", type=int, required=True)
+    rreply.add_argument("--note", default="")
+    rreply.add_argument("--json", action="store_true")
+
+    rout = sub.add_parser("record-outcome",
+                          help="record qualification or a final outcome")
+    rout.add_argument("--db", default=str(DEFAULT_DB))
+    rout.add_argument("--policy", default=None)
+    rout.add_argument("--listing-id", type=int, required=True)
+    rout.add_argument("--outcome", choices=("qualified", "won", "lost"), required=True)
+    rout.add_argument("--note", default="")
+    rout.add_argument("--json", action="store_true")
+
+    alist = sub.add_parser("alerts", help="pending system alerts")
+    alist.add_argument("--db", default=str(DEFAULT_DB))
+    alist.add_argument("--json", action="store_true")
+    alist.add_argument("--limit", type=int, default=50)
+
+    asend = sub.add_parser("alerts-send", help="deliver pending alerts")
+    asend.add_argument("--db", default=str(DEFAULT_DB))
+    asend.add_argument("--send", action="store_true",
+                       help="really send via telegram; without it nothing is delivered")
+    asend.add_argument("--limit", type=int, default=50)
+    asend.add_argument("--json", action="store_true")
+
+    metr = sub.add_parser("metrics", help="pipeline metrics for the last days")
+    metr.add_argument("--db", default=str(DEFAULT_DB))
+    metr.add_argument("--json", action="store_true")
+    metr.add_argument("--days", type=int, default=30)
+
     args = p.parse_args(argv)
     try:
         return _run(args)
@@ -220,6 +342,38 @@ def _run(args: argparse.Namespace) -> int:
         return _cmd_fail_job(args)
     if args.cmd == "save-proposal":
         return _cmd_save_proposal(args)
+    if args.cmd == "send-guard":
+        return _cmd_send_guard(args)
+    if args.cmd == "prepare-send":
+        return _cmd_prepare_send(args)
+    if args.cmd == "begin-send":
+        return _cmd_begin_send(args)
+    if args.cmd == "mark-sent":
+        return _cmd_mark_sent(args)
+    if args.cmd == "mark-failed":
+        return _cmd_mark_failed(args)
+    if args.cmd == "mark-unknown":
+        return _cmd_mark_unknown(args)
+    if args.cmd == "reconcile":
+        return _cmd_reconcile(args)
+    if args.cmd == "auto-send":
+        return _cmd_auto_send(args)
+    if args.cmd == "followups":
+        return _cmd_followups(args)
+    if args.cmd == "followup-run":
+        return _cmd_followup_run(args)
+    if args.cmd == "followup-sent":
+        return _cmd_followup_sent(args)
+    if args.cmd == "record-reply":
+        return _cmd_record_reply(args)
+    if args.cmd == "record-outcome":
+        return _cmd_record_outcome(args)
+    if args.cmd == "alerts":
+        return _cmd_alerts(args)
+    if args.cmd == "alerts-send":
+        return _cmd_alerts_send(args)
+    if args.cmd == "metrics":
+        return _cmd_metrics(args)
     raise ValueError(f"unknown command: {args.cmd}")
 
 
@@ -548,6 +702,191 @@ def _cmd_save_proposal(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     print(json.dumps(saved, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def _run_db(args: argparse.Namespace, work):
+    """Open, migrate, run work(conn), commit and close for a new-style command.
+
+    A failure rolls back, so no command leaves half-applied writes behind;
+    the shared main() turns the re-raised error into rc 1 on stderr.
+    """
+    conn = db.connect(args.db)
+    try:
+        db.apply_migrations(conn)
+        result = work(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return result
+
+
+def _print_json(value) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+
+
+def _cmd_send_guard(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    verdict = _run_db(args, lambda conn: executor.evaluate_send(
+        conn, args.listing_id, policy=pol))
+    _print_value(verdict, args.json)
+    return 0
+
+
+def _cmd_prepare_send(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    packet = _run_db(args, lambda conn: executor.prepare_send(
+        conn, args.listing_id, pol, mode="assist", proposal_id=args.proposal_id))
+    _print_json(packet)
+    return 0
+
+
+def _cmd_begin_send(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    result = _run_db(args, lambda conn: executor.begin_send(
+        conn, args.listing_id, args.send_key, policy=pol))
+    _print_json(result)
+    return 0
+
+
+def _cmd_mark_sent(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    result = _run_db(args, lambda conn: executor.mark_sent(
+        conn, args.listing_id, args.send_key, receipt=args.receipt, policy=pol))
+    _print_json(result)
+    return 0
+
+
+def _cmd_mark_failed(args: argparse.Namespace) -> int:
+    result = _run_db(args, lambda conn: executor.mark_failed(
+        conn, args.listing_id, args.send_key, reason=args.reason))
+    _print_json(result)
+    return 0
+
+
+def _cmd_mark_unknown(args: argparse.Namespace) -> int:
+    result = _run_db(args, lambda conn: executor.mark_unknown(
+        conn, args.listing_id, args.send_key, reason=args.reason))
+    _print_json(result)
+    return 0
+
+
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    if args.list:
+        rows = _run_db(args, lambda conn: executor.list_stale_sends(conn, policy=pol))
+        _print_value(rows, args.json)
+        return 0
+    if args.listing_id is None or args.resolution is None:
+        raise ValueError("reconcile needs --listing-id and --as sent|failed")
+    result = _run_db(args, lambda conn: executor.reconcile_send(
+        conn, args.listing_id, args.resolution, policy=pol,
+        receipt=args.receipt, reason=args.reason))
+    _print_json(result)
+    return 0
+
+
+def _cmd_auto_send(args: argparse.Namespace) -> int:
+    if args.execute and not args.executor_cmd:
+        raise ValueError("--executor-cmd is required with --execute")
+    pol = load_policy(args.policy)
+    executor_fn = (executor.subprocess_executor(args.executor_cmd)
+                   if args.executor_cmd else None)
+    result = _run_db(args, lambda conn: executor.auto_send_tick(
+        conn, pol, execute=args.execute, executor=executor_fn, limit=args.limit))
+    _print_json(result)  # a dry-run tick prints its plan too
+    return 0
+
+
+def _cmd_followups(args: argparse.Namespace) -> int:
+    rows = _run_db(args, lambda conn: followups.due_followups(conn, limit=args.limit))
+    if args.json:
+        _print_json(rows)
+        return 0
+    for row in rows:
+        print(f"{row['followup_id']} #{row['attempt_no']} {row['kind']} "
+              f"{row['source']}/{row['external_id']} due {row['due_at']} "
+              f"| {row.get('title') or '-'} {row.get('url') or ''}")
+    return 0
+
+
+def _cmd_followup_run(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    result = _run_db(args, lambda conn: followups.run_followup_scheduler(
+        conn, pol, limit=args.limit))
+    if args.json:
+        _print_json(result)
+        return 0
+    print(f"due={result['due']} queued={result['queued']}")
+    return 0
+
+
+def _cmd_followup_sent(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy)
+    result = _run_db(args, lambda conn: followups.mark_followup_sent(
+        conn, args.id, policy=pol))
+    if args.json:
+        _print_json(result)
+        return 0
+    nxt = result["next_followup_id"] if result["next_followup_id"] else "none"
+    print(f"followup {result['followup_id']}: done, next {nxt}")
+    return 0
+
+
+def _cmd_record_reply(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy) if args.policy else None
+    result = _run_db(args, lambda conn: followups.record_reply(
+        conn, args.listing_id, note=args.note, policy=pol))
+    if args.json:
+        _print_json(result)
+        return 0
+    print(f"listing {result['listing_id']}: response {result['response_id']} "
+          f"{result['status']}, followups cancelled {result['followups_cancelled']}")
+    return 0
+
+
+def _cmd_record_outcome(args: argparse.Namespace) -> int:
+    pol = load_policy(args.policy) if args.policy else None
+    result = _run_db(args, lambda conn: followups.record_outcome(
+        conn, args.listing_id, args.outcome, note=args.note, policy=pol))
+    if args.json:
+        _print_json(result)
+        return 0
+    print(f"listing {result['listing_id']}: response {result['response_id']} "
+          f"{result['status']}, followups cancelled {result['followups_cancelled']}")
+    return 0
+
+
+def _cmd_alerts(args: argparse.Namespace) -> int:
+    rows = _run_db(args, lambda conn: alerts.pending_alerts(conn, limit=args.limit))
+    if args.json:
+        _print_json(rows)
+        return 0
+    for row in rows:
+        print(f"{row['id']} {row['status']} -> {row.get('chat_id') or '-'} "
+              f"| {row['text']}")
+    return 0
+
+
+def _cmd_alerts_send(args: argparse.Namespace) -> int:
+    sender = alerts.telegram_sender_from_env() if args.send else None
+    result = _run_db(args, lambda conn: alerts.deliver_alerts(
+        conn, sender=sender, limit=args.limit))
+    if args.json:
+        _print_json(result)
+        return 0
+    mode = "dry-run" if result["dry_run"] else "send"
+    print(f"alerts {mode}: sent={result['sent']} failed={result['failed']} "
+          f"pending={len(result['items'])}")
+    return 0
+
+
+def _cmd_metrics(args: argparse.Namespace) -> int:
+    data = _run_db(args, lambda conn: queries.metrics(conn, days=args.days))
+    _print_value(data, args.json)
     return 0
 
 

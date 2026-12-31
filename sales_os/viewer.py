@@ -1,11 +1,14 @@
-"""Offline HTML board over the Sales OS store (MA-087 MVP-1/2, part C).
+"""Offline HTML board over the Sales OS store (MA-087 MVP-1/2/3, part C).
 
 One static page, inline CSS/JS only, no external fonts/scripts/images and no
 network access; every DB value is escaped with html.escape(quote=True).
 
-MVP-2: reads listing.fit / sendability / priority, the triage and draft
-queues straight from SQL (queries helpers may not exist yet) and survives a
-pre-003 database by checking the actual listing columns first.
+MVP-2: listing.fit / sendability / priority, the triage and draft queues,
+read straight from SQL so the viewer does not depend on helper timing;
+survives pre-003 databases by checking the actual columns first.
+MVP-3: follow-up and pending-alert sections plus response funnel metrics;
+migration 004 columns (kind/attempt_no/attempts) degrade to dashes when
+absent, and a schema without the tables shows empty sections, never a crash.
 """
 
 import html
@@ -101,9 +104,9 @@ def write(conn: sqlite3.Connection, out_path: str | Path) -> int:
     return len(data["listings"])
 
 
-def _listing_columns(conn: sqlite3.Connection) -> set:
-    """Actual listing column names: migration 003 columns may be absent."""
-    return {row[1] for row in conn.execute("PRAGMA table_info(listing)")}
+def _table_columns(conn: sqlite3.Connection, table: str) -> set:
+    """Actual column names of a table; later-migration columns may be absent."""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def _new_listing_select(cols: set) -> str:
@@ -132,10 +135,12 @@ def _listing_sql(cols: set) -> str:
 
 
 def _collect(conn: sqlite3.Connection) -> dict:
-    cols = _listing_columns(conn)
+    cols = _table_columns(conn, "listing")
     queue, queue_total = _detail_queue(conn, cols)
     triage, triage_total = _triage_queue(conn, cols)
     draft, draft_total = _draft_queue(conn)
+    followups, followup_open, followup_due = _followup_queue(conn)
+    alerts, alerts_pending = _alert_queue(conn)
     return {
         "generated_at": utc_now(),
         "report": queries.report(conn),
@@ -146,6 +151,12 @@ def _collect(conn: sqlite3.Connection) -> dict:
         "triage_total": triage_total,
         "draft": draft,
         "draft_total": draft_total,
+        "followups": followups,
+        "followup_open": followup_open,
+        "followup_due": followup_due,
+        "alerts": alerts,
+        "alerts_pending": alerts_pending,
+        "metrics": _response_metrics(conn),
         "fit_count": _count_fit(conn, cols),
         "sendability": _sendability_breakdown(conn, cols),
         "cols": cols,
@@ -332,6 +343,79 @@ def _draft_queue(conn: sqlite3.Connection) -> tuple[list | None, int | None]:
     return rows[:_MINI_QUEUE_LIMIT], len(rows)
 
 
+# A sent/replied/won proof event may sit on the response or on its listing
+# (legacy imports write listing events), same as queries._OFFER_SENT_EVENT.
+_EVENT_METRIC_SQL = (
+    " SELECT COUNT(DISTINCT r.id) FROM response r WHERE EXISTS ("
+    " SELECT 1 FROM event e WHERE e.type = ? AND ("
+    " (e.entity_type = 'response' AND e.entity_id = r.id)"
+    " OR (e.entity_type = 'listing' AND e.entity_id = r.listing_id)))"
+)
+
+
+def _response_metrics(conn: sqlite3.Connection) -> dict:
+    """Sent/replied/won response counts and the reply rate in percent; every
+    value is None when the schema cannot be queried (rendered as dashes)."""
+    metrics: dict = {"sent": None, "replied": None, "won": None, "reply_rate": None}
+    try:
+        for key in ("sent", "replied", "won"):
+            metrics[key] = conn.execute(_EVENT_METRIC_SQL, (key,)).fetchone()[0]
+    except sqlite3.OperationalError:
+        return metrics
+    if metrics["sent"]:
+        metrics["reply_rate"] = round(100 * metrics["replied"] / metrics["sent"])
+    return metrics
+
+
+def _followup_queue(
+    conn: sqlite3.Connection,
+) -> tuple[list | None, int | None, int | None]:
+    """Open follow-ups (first _MINI_QUEUE_LIMIT, earliest due first) + open
+    and due counts; kind/attempt_no exist only after migration 004."""
+    cols = _table_columns(conn, "followup")
+    extra = "".join(f", f.{name}" for name in ("kind", "attempt_no") if name in cols)
+    sql = (
+        " SELECT f.id, f.due_at, l.source, l.external_id, l.url, l.title,"
+        " r.status AS response_status, r.channel" + extra
+        + " FROM followup f"
+        " JOIN listing l ON l.id = f.listing_id"
+        " LEFT JOIN response r ON r.id = f.response_id"
+        " WHERE f.status = 'open'"
+        " ORDER BY f.due_at, f.id"
+    )
+    try:
+        rows = [dict(row) for row in conn.execute(sql + " LIMIT ?", (_MINI_QUEUE_LIMIT,))]
+        open_count = conn.execute(
+            "SELECT COUNT(*) FROM followup WHERE status = 'open'"
+        ).fetchone()[0]
+        due_count = conn.execute(
+            "SELECT COUNT(*) FROM followup WHERE status = 'open' AND due_at <= ?",
+            (utc_now(),),
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return None, None, None
+    return rows, int(open_count), int(due_count)
+
+
+def _alert_queue(conn: sqlite3.Connection) -> tuple[list | None, int | None]:
+    """Pending alerts (first _MINI_QUEUE_LIMIT) + the pending total; attempts
+    exists only after migration 004."""
+    cols = _table_columns(conn, "alert_outbox")
+    extra = ", attempts" if "attempts" in cols else ""
+    sql = (
+        " SELECT alert_key, chat_id, text, created_at" + extra
+        + " FROM alert_outbox WHERE status = 'pending' ORDER BY id"
+    )
+    try:
+        rows = [dict(row) for row in conn.execute(sql + " LIMIT ?", (_MINI_QUEUE_LIMIT,))]
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM alert_outbox WHERE status = 'pending'"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return None, None
+    return rows, int(pending)
+
+
 def _count_fit(conn: sqlite3.Connection, cols: set) -> int | None:
     """Listings with a non-NULL fit; None when the column does not exist."""
     if "fit" not in cols:
@@ -370,6 +454,8 @@ def _page(data: dict) -> str:
         _mini_queue_html(
             "draft-queue", "Готовы к черновику", data["draft"], data["draft_total"]
         ),
+        _followups_html(data),
+        _alerts_html(data),
         _listings_html(data),
     ]
     if data["listings"]:
@@ -403,6 +489,9 @@ def _summary_html(data: dict) -> str:
         ("в триаже", data["triage_total"], "listing_ids в pending jobs kind='triage'"),
         ("к черновику", data["draft_total"],
          "allow/extra_fit, review new/triaged, без proposal/response"),
+        ("follow-up", data["followup_open"],
+         "followup status='open'; due: due_at <= now"),
+        ("алерты", data["alerts_pending"], "alert_outbox status='pending'"),
         ("откликов", report["responses_total"], ""),
         ("связей дублей", report["duplicate_links"], ""),
         ("событий", sum(events.values()), events_detail or "нет"),
@@ -414,12 +503,21 @@ def _summary_html(data: dict) -> str:
             f'<span class="kpi"{title_attr}><b>{_kpi_value(value)}</b>'
             f"<span>{_e(label)}</span></span>"
         )
+    funnel = data["metrics"]
+    funnel_chips = [
+        ("отправлено", _kpi_value(funnel["sent"])),
+        ("ответов", _kpi_value(funnel["replied"])),
+        ("сделок", _kpi_value(funnel["won"])),
+        ("reply rate", f'{funnel["reply_rate"]}%' if funnel["reply_rate"] is not None
+         else _DASH),
+    ]
     groups = (
         ("По источникам", sorted(report["listings_by_source"].items())),
         ("По review", _ordered(report["listings_by_review"], _REVIEW_ORDER)),
         ("По state", _ordered(report["listings_by_state"], _STATE_ORDER)),
         ("По sendability", data["sendability"]),
         ("Отклики по статусам", _ordered(report["responses_by_status"], _RESPONSE_ORDER)),
+        ("Воронка", funnel_chips if funnel["sent"] is not None else None),
     )
     group_html = "".join(
         f'<div><h3>{_e(title)}</h3><p class="chips">{_chips(counts)}</p></div>'
@@ -568,6 +666,102 @@ def _mini_queue_row(row: dict) -> str:
         f"<td>{_sendability_cell(row.get('sendability'))}</td>"
         f"<td>{_show(row.get('priority'))}</td>"
         f"<td>{_show(row.get('decision'))}</td></tr>"
+    )
+
+
+def _followups_html(data: dict) -> str:
+    """Open follow-ups sorted by due_at; kind/attempt_no need migration 004."""
+    rows = data["followups"]
+    open_count = data["followup_open"]
+    due = data["followup_due"]
+    head = (
+        '<section id="followups" aria-label="Follow-up (due)">'
+        f'<h2>Follow-up (due) <span class="count">{_kpi_value(open_count)}</span>'
+        f'<span class="muted"> · due: {_kpi_value(due)}</span></h2>'
+    )
+    if rows is None:
+        return head + '<p class="empty">Нет данных на этой схеме базы.</p></section>'
+    if not rows:
+        return head + '<p class="empty">Открытых follow-up нет.</p></section>'
+    header = (
+        "<tr><th>Источник / ID</th><th>Заголовок</th><th>Срок</th><th>Вид</th>"
+        "<th>Попытка</th><th>Канал</th><th>Отклик</th><th>Просрочен?</th></tr>"
+    )
+    now = data["generated_at"]
+    more = (
+        f'<p class="muted">Показаны первые {len(rows)} из {open_count}.</p>'
+        if open_count is not None and open_count > len(rows) else ""
+    )
+    return (
+        head + '<div class="table-wrap"><table><thead>' + header + "</thead><tbody>"
+        + "".join(_followup_row(row, now) for row in rows)
+        + "</tbody></table></div>" + more + "</section>"
+    )
+
+
+def _followup_row(row: dict, now: str) -> str:
+    url = str(row["url"]) if _is_url(row["url"]) else ""
+    id_text = f"{row['source']}/{row['external_id']}"
+    id_html = (
+        f'<a href="{_e(url)}" target="_blank" rel="noopener">{_e(id_text)}</a>'
+        if url else _e(id_text)
+    )
+    title = str(row.get("title") or "")
+    due_at = str(row.get("due_at") or "")
+    if due_at and due_at <= now:
+        overdue = '<span class="err">да</span>'
+    elif due_at:
+        overdue = '<span class="warn">скоро</span>'
+    else:
+        overdue = _DASH
+    return (
+        f'<tr><td class="id">{id_html}</td>'
+        f'<td class="title" title="{_e(title)}">'
+        f"{_e(_clip(title)) if title else _DASH}</td>"
+        f"<td>{_show(due_at)}</td>"
+        f"<td>{_show(row.get('kind'))}</td>"
+        f"<td>{_show(row.get('attempt_no'))}</td>"
+        f"<td>{_show(row.get('channel'))}</td>"
+        f"<td>{_show(row.get('response_status'))}</td>"
+        f"<td>{overdue}</td></tr>"
+    )
+
+
+def _alerts_html(data: dict) -> str:
+    """Pending alerts from alert_outbox; attempts needs migration 004."""
+    rows = data["alerts"]
+    pending = data["alerts_pending"]
+    head = (
+        '<section id="alerts" aria-label="Алерты">'
+        f'<h2>Алерты (pending) <span class="count">{_kpi_value(pending)}</span></h2>'
+    )
+    if rows is None:
+        return head + '<p class="empty">Нет данных на этой схеме базы.</p></section>'
+    if not rows:
+        return head + '<p class="empty">Нет алертов в очереди.</p></section>'
+    header = (
+        "<tr><th>Ключ</th><th>Чат</th><th>Текст</th><th>Создан</th><th>Попыток</th></tr>"
+    )
+    more = (
+        f'<p class="muted">Показаны первые {len(rows)} из {pending}.</p>'
+        if pending is not None and pending > len(rows) else ""
+    )
+    return (
+        head + '<div class="table-wrap"><table><thead>' + header + "</thead><tbody>"
+        + "".join(_alert_row(row) for row in rows)
+        + "</tbody></table></div>" + more + "</section>"
+    )
+
+
+def _alert_row(row: dict) -> str:
+    text = str(row.get("text") or "")
+    return (
+        f'<tr><td class="id">{_show(row.get("alert_key"))}</td>'
+        f"<td>{_show(row.get('chat_id'))}</td>"
+        f'<td class="title" title="{_e(text)}">'
+        f"{_e(_clip(text)) if text else _DASH}</td>"
+        f"<td>{_show(row.get('created_at'))}</td>"
+        f"<td>{_show(row.get('attempts'))}</td></tr>"
     )
 
 
@@ -751,6 +945,7 @@ td.title { min-width: 240px; overflow-wrap: anywhere; }
 td.star { color: var(--warn); white-space: nowrap; }
 .ok { color: var(--ok); }
 .err { color: var(--err); }
+.warn { color: var(--warn); }
 .filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; align-items: center; }
 .filters input[type="search"], .filters select {
   min-height: 34px;

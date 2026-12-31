@@ -110,10 +110,10 @@ def test_utc_now_format():
 
 def test_migrations_are_idempotent(tmp_path):
     conn = db.connect(str(tmp_path / "s.db"))
-    assert db.apply_migrations(conn) == ["001_init", "002_ingest", "003_triage"]
+    assert db.apply_migrations(conn) == ["001_init", "002_ingest", "003_triage", "004_assist"]
     assert db.apply_migrations(conn) == []
     conn.close()
-    assert db.migrate(str(tmp_path / "s2.db")) == ["001_init", "002_ingest", "003_triage"]
+    assert db.migrate(str(tmp_path / "s2.db")) == ["001_init", "002_ingest", "003_triage", "004_assist"]
     assert db.migrate(str(tmp_path / "s2.db")) == []
 
 

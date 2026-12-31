@@ -1,7 +1,10 @@
-"""Read-only queries: pipeline report, listing view, source health, queues."""
+"""Read-only queries: pipeline report, listing view, source health, queues, metrics."""
 
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
+
+from sales_os.db import utc_now
 
 
 def _group(conn: sqlite3.Connection, sql: str) -> dict:
@@ -217,3 +220,156 @@ def draft_queue(conn: sqlite3.Connection, limit: int = 200) -> list[dict]:
         (limit,),
     ).fetchall()
     return [{**dict(row), "reason_codes": _reason_codes(row["reason_codes"])} for row in rows]
+
+
+def _ts(value) -> datetime | None:
+    """UTC datetime from a store timestamp, or None when it cannot be parsed."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def metrics(conn: sqlite3.Connection, days: int = 30) -> dict:
+    """Operational metrics over the funnel, queues, alerts and follow-ups.
+
+    Counts read the event journal (response-entity sent/replied/... events),
+    so they are safe on an empty database and never depend on legacy rows.
+    """
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        # tests expect ValueError for a malformed window, not TypeError
+        raise ValueError(f"days must be an integer >= 1: {days!r}")
+
+    def responses(event_type: str) -> int:
+        return conn.execute(
+            "SELECT COUNT(DISTINCT entity_id) FROM event"
+            " WHERE entity_type = 'response' AND type = ?", (event_type,)
+        ).fetchone()[0]
+
+    funnel = {"discovered": conn.execute(
+        "SELECT COUNT(DISTINCT entity_id) FROM event"
+        " WHERE entity_type = 'listing' AND type = 'discovered'").fetchone()[0]}
+    for key in ("sent", "replied", "qualified", "won", "lost"):
+        funnel[key] = responses(key)
+
+    sent_join = (
+        " JOIN response r ON r.id = e.entity_id"
+        " JOIN listing l ON l.id = r.listing_id"
+        " WHERE e.entity_type = 'response' AND e.type = 'sent'"
+    )
+    sent_by_source = _group(
+        conn, "SELECT l.source, COUNT(DISTINCT e.entity_id) FROM event e" + sent_join
+        + " GROUP BY l.source")
+    sent_by_vertical = _group(
+        conn, "SELECT l.vertical, COUNT(DISTINCT e.entity_id) FROM event e" + sent_join
+        + " GROUP BY l.vertical")
+
+    conversion = {
+        "sent": funnel["sent"], "replied": funnel["replied"],
+        "qualified": funnel["qualified"], "won": funnel["won"],
+        "reply_rate": round(funnel["replied"] / funnel["sent"], 4) if funnel["sent"] else 0.0,
+        "win_rate": round(funnel["won"] / funnel["sent"], 4) if funnel["sent"] else 0.0,
+    }
+
+    # latency per response: the earliest sent event against the listing stamps;
+    # broken timestamps drop the sample instead of failing the whole report
+    published: list[float] = []
+    discovered: list[float] = []
+    for row in conn.execute(
+            "SELECT MIN(e.occurred_at) AS sent_at, l.published_at, l.created_at"
+            " FROM event e JOIN response r ON r.id = e.entity_id"
+            " JOIN listing l ON l.id = r.listing_id"
+            " WHERE e.entity_type = 'response' AND e.type = 'sent' GROUP BY r.id"):
+        sent, created = _ts(row["sent_at"]), _ts(row["created_at"])
+        if sent is None or created is None:
+            continue
+        discovered.append((sent - created).total_seconds() / 3600)
+        published_at = _ts(row["published_at"])
+        if published_at is not None:
+            published.append((sent - published_at).total_seconds() / 3600)
+
+    def avg(values: list[float]) -> float | None:
+        return round(sum(values) / len(values), 2) if values else None
+
+    latency_hours = {"published_to_sent_avg": avg(published),
+                     "discovered_to_sent_avg": avg(discovered),
+                     "samples": len(discovered)}
+
+    triage_pending_listings = 0
+    for row in conn.execute(
+            "SELECT payload FROM job WHERE kind = 'triage' AND status = 'pending'"):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("listing_ids"), list):
+            triage_pending_listings += len(payload["listing_ids"])
+    queues = {
+        "detail_pending": conn.execute(
+            "SELECT COUNT(*) FROM job WHERE kind = 'detail' AND status = 'pending'"
+        ).fetchone()[0],
+        "triage_pending_jobs": conn.execute(
+            "SELECT COUNT(*) FROM job WHERE kind = 'triage' AND status = 'pending'"
+        ).fetchone()[0],
+        "triage_pending_listings": triage_pending_listings,
+        "draft_candidates": len(draft_queue(conn, limit=100000)),
+    }
+
+    alert_counts = _group(conn, "SELECT status, COUNT(*) FROM alert_outbox GROUP BY status")
+    followup_counts = _group(conn, "SELECT status, COUNT(*) FROM followup GROUP BY status")
+
+    skip_reasons: dict[str, int] = {}
+    for row in conn.execute(
+            "SELECT a.reason_codes FROM assessment a"
+            " JOIN listing l ON l.id = a.listing_id AND l.policy_version = a.policy_version"
+            " WHERE a.source = 'policy' AND a.decision = 'skip'"):
+        for code in _reason_codes(row["reason_codes"]):
+            if isinstance(code, str) and code:
+                skip_reasons[code] = skip_reasons.get(code, 0) + 1
+
+    # the daily series covers the whole window, zeros included, ascending
+    today = datetime.now(UTC).date()
+    start = today - timedelta(days=days - 1)
+    daily = [{"date": day.isoformat(), "discovered": 0, "sent": 0, "replied": 0}
+             for day in (start + timedelta(days=i) for i in range(days))]
+    by_date = {item["date"]: item for item in daily}
+    bounds = (daily[0]["date"], daily[-1]["date"])
+    for event_type, entity in (("discovered", "listing"), ("sent", "response"),
+                               ("replied", "response")):
+        for row in conn.execute(
+                "SELECT date(occurred_at), COUNT(*) FROM event"
+                " WHERE entity_type = ? AND type = ?"
+                " AND date(occurred_at) BETWEEN ? AND ?"
+                " GROUP BY date(occurred_at)", (entity, event_type, *bounds)):
+            item = by_date.get(row[0])
+            if item is not None:
+                item[event_type] = row[1]
+
+    return {
+        "generated_at": utc_now(),
+        "days": days,
+        "funnel": funnel,
+        "sent_by_source": sent_by_source,
+        "sent_by_vertical": sent_by_vertical,
+        "conversion": conversion,
+        "latency_hours": latency_hours,
+        "queues": queues,
+        "responses_by_status": _group(
+            conn, "SELECT status, COUNT(*) FROM response GROUP BY status"),
+        "alerts": {"pending": alert_counts.get("pending", 0),
+                   "sent": alert_counts.get("sent", 0),
+                   "failed": alert_counts.get("failed", 0)},
+        "followups": {"open": followup_counts.get("open", 0),
+                      "due": conn.execute(
+                          "SELECT COUNT(*) FROM followup"
+                          " WHERE status = 'open' AND due_at <= ?",
+                          (utc_now(),)).fetchone()[0],
+                      "done": followup_counts.get("done", 0),
+                      "cancelled": followup_counts.get("cancelled", 0)},
+        "source_health": source_health(conn),
+        "skip_reasons": skip_reasons,
+        "daily": daily,
+    }

@@ -28,6 +28,17 @@ flaks = "unknown"
 geekjob = "unknown"
 tgchannel = "free"
 
+[automation]
+# MVP-3 send rollout: assist prepares packets a human clicks; execute would
+# only ever be unlocked here, behind auto_send_enabled.
+mode = "assist"
+auto_send_enabled = false
+alert_chat_id = "-5597335125"
+followup_exchange_hours = 20
+followup_hh_working_days = 2
+max_followups = 2
+stale_send_minutes = 15
+
 [[verticals]]
 key = "salebot"
 title = "Salebot support bots"
