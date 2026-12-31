@@ -4,8 +4,10 @@ The policy file is the single source of truth for what the pipeline may touch;
 load_policy refuses anything that weakens the safety rules.
 """
 
+import re
 import tomllib
 from dataclasses import dataclass
+from functools import cache
 
 
 @dataclass(frozen=True)
@@ -121,23 +123,34 @@ def load_policy(path: str) -> Policy:
     return Policy(version=version, rules=rules, hard_stops=tuple(stops), verticals=tuple(verticals))
 
 
+@cache
+def _word_start(keyword: str) -> re.Pattern[str]:
+    """Matcher for a keyword at the start of a word: «бот» must not hit «работа»."""
+    return re.compile(r"(?<!\w)" + re.escape(keyword.lower()))
+
+
 def hard_stop(policy: Policy, text: str) -> bool:
-    """True when any hard-stop keyword appears in the text (case-insensitive substring)."""
+    """True when any hard-stop keyword starts a word in the text (case-insensitive)."""
     lowered = text.lower()
-    return any(s.lower() in lowered for s in policy.hard_stops)
+    return any(_word_start(s).search(lowered) for s in policy.hard_stops)
 
 
 def classify(policy: Policy, text: str) -> str | None:
     """Vertical key for the text, or None on a hard stop or no match.
 
-    Non-core verticals are matched first (file order), core last, so new
-    territory is not swallowed by the broad core keywords.
+    Keywords match at the start of a word, so stems like «автоматизац»
+    still work while «удалённая работа» never hits «бот». Non-core verticals
+    are matched first (file order), core last, so new territory is not
+    swallowed by the broad core keywords.
     """
     if hard_stop(policy, text):
         return None
     lowered = text.lower()
     ordered = [v for v in policy.verticals if not v.core] + [v for v in policy.verticals if v.core]
-    return next((v.key for v in ordered if any(k.lower() in lowered for k in v.keywords)), None)
+    for v in ordered:
+        if any(_word_start(k).search(lowered) for k in v.keywords):
+            return v.key
+    return None
 
 
 def is_extra_fit(policy: Policy, key: str) -> bool:

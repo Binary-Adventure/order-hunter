@@ -6,7 +6,9 @@ from hunter.notify import budget_text, format_order, make_sender
 
 
 def order(**kw):
-    base = dict(source="flru", ext_id="1", title="Бот", text="", url="https://x/1")
+    base = {
+        "source": "flru", "ext_id": "1", "title": "Бот", "text": "", "url": "https://x/1",
+    }
     return Order(**{**base, **kw})
 
 
@@ -29,13 +31,13 @@ def test_budget_shown_or_marked_unknown():
 @pytest.mark.parametrize(
     "kw, expected",
     [
-        (dict(budget=1200), "1 200 ₽"),
-        (dict(budget=500, currency="USD"), "$500"),
-        (dict(budget=12000, currency="USD"), "$12 000"),
-        (dict(budget=300, currency="EUR"), "€300"),
-        (dict(budget=12000, currency="EUR"), "€12 000"),
-        (dict(budget=12000, currency="GBP"), "12000 GBP"),
-        (dict(budget=None, currency="USD"), "бюджет не указан"),
+        ({"budget": 1200}, "1 200 ₽"),
+        ({"budget": 500, "currency": "USD"}, "$500"),
+        ({"budget": 12000, "currency": "USD"}, "$12 000"),
+        ({"budget": 300, "currency": "EUR"}, "€300"),
+        ({"budget": 12000, "currency": "EUR"}, "€12 000"),
+        ({"budget": 12000, "currency": "GBP"}, "12000 GBP"),
+        ({"budget": None, "currency": "USD"}, "бюджет не указан"),
     ],
 )
 def test_budget_text_by_currency(kw, expected):

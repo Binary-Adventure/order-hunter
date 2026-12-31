@@ -1,5 +1,6 @@
-"""Read-only queries: pipeline report and single-listing view for CLI/diagnostics."""
+"""Read-only queries: pipeline report, listing view, source health, detail queue."""
 
+import json
 import sqlite3
 
 
@@ -107,3 +108,55 @@ def show_listing(
             " (SELECT id FROM response WHERE listing_id = ?))"
             " ORDER BY occurred_at, id", (lid, lid, lid, lid))],
     }
+
+
+def source_health(conn: sqlite3.Connection) -> list[dict]:
+    """Per-source ingestion state, 'never' when a source has not run yet."""
+    rows = []
+    for row in conn.execute("SELECT * FROM source_state ORDER BY source"):
+        health = dict(row)
+        health["status"] = health.get("last_status") or "never"
+        rows.append(health)
+    return rows
+
+
+def detail_queue(conn: sqlite3.Connection, status: str = "pending") -> list[dict]:
+    """Detail-fetch jobs with their listing side; 'all' skips the status filter.
+
+    The LEFT JOIN is on purpose: a payload without a usable listing_id keeps
+    its job row with empty listing fields instead of dropping the job.
+    """
+    sql = (
+        "SELECT j.id AS job_id, j.status AS job_status, j.attempts, j.payload, j.created_at,"
+        " l.id AS listing_id, l.source, l.external_id, l.url, l.title, l.vertical, l.review_state"
+        " FROM job j LEFT JOIN listing l ON l.id = json_extract(j.payload, '$.listing_id')"
+        " WHERE j.kind = 'detail'"
+    )
+    params: tuple = ()
+    if status != "all":
+        sql += " AND j.status = ?"
+        params = (status,)
+    rows = []
+    for row in conn.execute(sql + " ORDER BY j.id", params):
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        rows.append({
+            "job_id": row["job_id"],
+            "job_status": row["job_status"],
+            "attempts": row["attempts"],
+            "payload": payload,
+            "reason": payload.get("reason"),
+            "created_at": row["created_at"],
+            "listing_id": row["listing_id"],
+            "source": row["source"],
+            "external_id": row["external_id"],
+            "url": row["url"],
+            "title": row["title"],
+            "vertical": row["vertical"],
+            "review_state": row["review_state"],
+        })
+    return rows

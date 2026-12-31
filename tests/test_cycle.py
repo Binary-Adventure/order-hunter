@@ -21,7 +21,7 @@ def env(tmp_path, monkeypatch):
 
 
 def run(env, **kw):
-    cfg, conn, feed, sent, send = env
+    cfg, conn, _feed, _sent, send = env
     return cycle.run_cycle(cfg, conn, send, env_state(env), sleep=lambda s: None, **kw)
 
 
@@ -75,7 +75,7 @@ def test_cap_per_run_leaves_the_rest_for_next_run(env, monkeypatch):
 
 
 def test_non_matching_orders_are_marked_seen_without_sending(env):
-    cfg, conn, feed, sent, _ = env
+    _cfg, conn, feed, _sent, _ = env
     feed["orders"] = [o(1)]
     run(env)
     feed["orders"] = [o(2, "Логотип"), o(1)]
@@ -83,7 +83,7 @@ def test_non_matching_orders_are_marked_seen_without_sending(env):
 
 
 def test_empty_source_warns_once_on_third_run_in_a_row(env, monkeypatch):
-    cfg, conn, feed, sent, send = env
+    cfg, conn, _feed, sent, send = env
     state = {}
     for _ in range(5):
         cycle.run_cycle(cfg, conn, send, state, sleep=lambda s: None)
@@ -91,7 +91,7 @@ def test_empty_source_warns_once_on_third_run_in_a_row(env, monkeypatch):
 
 
 def test_warning_is_retried_after_failed_send(env):
-    cfg, conn, feed, sent, _ = env
+    cfg, conn, _feed, _sent, _ = env
     calls = []
 
     def send(text):
@@ -224,7 +224,7 @@ def test_per_source_filter_override_applies_in_cycle(env):
 
 
 def test_failing_source_counts_as_empty_and_other_sources_still_run(env, monkeypatch):
-    cfg, conn, feed, sent, send = env
+    cfg, conn, _feed, sent, send = env
     monkeypatch.setitem(cycle.SOURCES, "tg", lambda c: [o(9)])
     monkeypatch.setitem(cycle.SOURCES, "flru", lambda c: (_ for _ in ()).throw(RuntimeError("boom")))
     cfg["sources"]["tg"] = {}

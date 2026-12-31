@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 from sales_os.db import utc_now
+from sales_os.normalize import canonical_url
 
 # Mirror of the CHECK constraints in migrations/001_init.sql: INSERT OR IGNORE would
 # swallow CHECK failures silently, so event fields are validated up front.
@@ -61,6 +62,25 @@ def get_or_create_opportunity(
     return cur.lastrowid
 
 
+def get_listing(conn: sqlite3.Connection, source: str, external_id: str) -> sqlite3.Row | None:
+    """The listing row for (source, external_id); None when absent."""
+    if not source or not external_id:
+        raise ValueError("source and external_id must be non-empty")
+    return conn.execute(
+        "SELECT * FROM listing WHERE source = ? AND external_id = ?", (source, external_id)
+    ).fetchone()
+
+
+def find_listing_by_url_key(conn: sqlite3.Connection, url_key: str | None) -> int | None:
+    """Id of the first listing stored with this canonical URL key."""
+    if not url_key:
+        return None
+    row = conn.execute(
+        "SELECT id FROM listing WHERE url_key = ? ORDER BY id LIMIT 1", (url_key,)
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
 def get_or_create_listing(
     conn: sqlite3.Connection,
     *,
@@ -68,6 +88,7 @@ def get_or_create_listing(
     external_id: str,
     opportunity_id: int | None = None,
     url: str | None = None,
+    url_key: str | None = None,
     title: str | None = None,
     text: str | None = None,
     budget_text: str | None = None,
@@ -88,13 +109,13 @@ def get_or_create_listing(
     """
     if not source or not external_id:
         raise ValueError("source and external_id must be non-empty")
-    row = conn.execute(
-        "SELECT * FROM listing WHERE source = ? AND external_id = ?", (source, external_id)
-    ).fetchone()
+    # an explicit url_key wins; otherwise it is derived from the canonical url
+    url_key = url_key or canonical_url(url)
+    row = get_listing(conn, source, external_id)
     if row is not None:
         _refresh_listing(
-            conn, row, opportunity_id=opportunity_id, url=url, title=title, text=text,
-            budget_text=budget_text, category=category, published_at=published_at,
+            conn, row, opportunity_id=opportunity_id, url=url, url_key=url_key, title=title,
+            text=text, budget_text=budget_text, category=category, published_at=published_at,
             deadline_at=deadline_at, note=note,
         )
         return row["id"], False
@@ -108,11 +129,11 @@ def get_or_create_listing(
     extra_fit = extra_fit or 0
     now = utc_now()
     cur = conn.execute(
-        "INSERT INTO listing (opportunity_id, source, external_id, url, title, text, budget_text,"
-        " category, published_at, deadline_at, state, review_state, vertical, extra_fit,"
-        " policy_version, legacy_status, note, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (opportunity_id, source, external_id, url, title, text, budget_text, category,
+        "INSERT INTO listing (opportunity_id, source, external_id, url, url_key, title, text,"
+        " budget_text, category, published_at, deadline_at, state, review_state, vertical,"
+        " extra_fit, policy_version, legacy_status, note, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (opportunity_id, source, external_id, url, url_key, title, text, budget_text, category,
          published_at, deadline_at, state, review_state, vertical, extra_fit,
          policy_version, legacy_status, note, created_at or now, now),
     )
@@ -134,6 +155,39 @@ def _refresh_listing(conn: sqlite3.Connection, row: sqlite3.Row, **fields) -> No
     updates["updated_at"] = utc_now()
     assignments = ", ".join(f"{name} = ?" for name in updates)
     conn.execute(f"UPDATE listing SET {assignments} WHERE id = ?", (*updates.values(), row["id"]))
+
+
+def request_detail(
+    conn: sqlite3.Connection, listing_id: int, reason: str, extra: dict | None = None
+) -> int | None:
+    """Queue a detail fetch for the listing; None when one is already
+    pending, running or done. Listings still in review become needs_detail.
+    """
+    if not listing_id or not reason:
+        raise ValueError("listing_id and reason must be non-empty")
+    active = conn.execute(
+        "SELECT 1 FROM job WHERE kind = 'detail'"
+        " AND json_extract(payload, '$.listing_id') = ?"
+        " AND status IN ('pending', 'running', 'done') LIMIT 1",
+        (listing_id,),
+    ).fetchone()
+    if active is not None:
+        return None
+    payload = json.dumps(
+        {"listing_id": listing_id, "reason": reason, **(extra or {})}, ensure_ascii=False
+    )
+    now = utc_now()
+    cur = conn.execute(
+        "INSERT INTO job (kind, payload, status, attempts, created_at, updated_at)"
+        " VALUES ('detail', ?, 'pending', 0, ?, ?)",
+        (payload, now, now),
+    )
+    conn.execute(
+        "UPDATE listing SET review_state = 'needs_detail', updated_at = ?"
+        " WHERE id = ? AND review_state = 'new'",
+        (now, listing_id),
+    )
+    return cur.lastrowid
 
 
 def add_sighting(

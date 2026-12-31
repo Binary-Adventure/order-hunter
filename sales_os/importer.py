@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sales_os.db import utc_now
+from sales_os.normalize import parse_listing_url as _norm_url
+from sales_os.normalize import title_key as _title_key
 from sales_os.policy import Policy, classify, is_extra_fit
 from sales_os.service import (
     add_response,
@@ -25,12 +27,6 @@ from sales_os.service import (
     record_event,
 )
 
-_URL_SOURCES = (
-    ("kwork", re.compile(r"kwork\.ru/projects/(\d+)")),
-    ("flru", re.compile(r"fl\.ru/projects/(\d+)")),
-    ("hh", re.compile(r"hh\.ru/vacancy/(\d+)")),
-    ("freelance_tg", re.compile(r"freelance\.tg/project/(\d+)")),
-)
 _PLATFORM_CHANNELS = (
     ("kwork", "kwork"),
     ("fl.ru", "flru"),
@@ -52,16 +48,6 @@ _RESPONSE_STATUS = {"sent": "sent", "replied": "replied", "spec": "qualified", "
 _PROGRESS_EVENT = {"replied": "replied", "spec": "qualified", "won": "won"}
 
 
-def _norm_url(url: str | None) -> tuple[str, str] | None:
-    """Map a listing URL to (source, external_id); None when unrecognized."""
-    text = str(url or "")
-    for source, pattern in _URL_SOURCES:
-        m = pattern.search(text)
-        if m:
-            return source, m.group(1)
-    return None
-
-
 def _stamp(value) -> str:
     """Coerce a date/datetime string to "YYYY-MM-DDTHH:MM:SSZ"; garbage passes through."""
     text = str(value or "").strip()
@@ -76,17 +62,6 @@ def _stamp(value) -> str:
     if dt.tzinfo is not None:
         dt = dt.astimezone(UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _norm_title(title: str | None) -> str:
-    text = re.sub(r"[^\wа-яё]+", " ", (title or "").lower())
-    return " ".join(text.split())
-
-
-def _title_key(title: str | None) -> str | None:
-    """Normalized title for cross-post grouping; empty/short titles never group."""
-    key = _norm_title(title)
-    return key if len(key) >= 10 else None
 
 
 def _classify_text(policy: Policy, title, text="", note="") -> str | None:
