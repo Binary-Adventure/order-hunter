@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Test order card</title>
+</head>
+<body>
+<h1>Test order card</h1>
+
+<div id="already-responded" hidden>already responded</div>
+<textarea id="response-text"></textarea>
+<input id="response-price" type="number">
+<button id="send-response" type="button">Отправить отклик</button>
+<div id="response-receipt" hidden></div>
+
+<script>
+// Local test card only: no network, nothing changes until the submit click,
+// and the receipt appears 150ms after it, like a real platform confirmation.
+document.getElementById("send-response").addEventListener("click", function () {
+  setTimeout(function () {
+    var receipt = document.getElementById("response-receipt");
+    receipt.textContent = "Тестовый отклик отправлен";
+    receipt.setAttribute("data-receipt", "test-receipt-1");
+    receipt.removeAttribute("hidden");
+  }, 150);
+});
+</script>
+</body>
+</html>

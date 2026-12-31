@@ -408,7 +408,9 @@ def list_stale_sends(conn: sqlite3.Connection, policy: Policy, *, now=None) -> l
 
 def subprocess_executor(cmd: str, timeout: int = 300) -> Callable[[dict], str]:
     """Build a sender that pipes the packet as JSON to `cmd` and returns the
-    receipt: the stdout as-is, or its "receipt" field when it answers JSON."""
+    receipt: the stdout as-is for plain text or non-object JSON, the "receipt"
+    field of a JSON object answer — and an error when an object answer comes
+    without a receipt (a dry-run report must never pose as one)."""
     def send(packet: dict) -> str:
         try:
             proc = subprocess.run(
@@ -427,9 +429,14 @@ def subprocess_executor(cmd: str, timeout: int = 300) -> Callable[[dict], str]:
             parsed = json.loads(stdout)
         except ValueError:
             return stdout
-        if isinstance(parsed, dict) and isinstance(parsed.get("receipt"), str) and parsed["receipt"]:
-            return parsed["receipt"]
-        return stdout
+        if not isinstance(parsed, dict):
+            return stdout  # a bare JSON string/number stays a plain-text receipt
+        receipt = parsed.get("receipt")
+        if not isinstance(receipt, str) or not receipt.strip():
+            # a JSON object is an executor's structured answer (e.g. a dry-run
+            # report): without a receipt it must never pose as one
+            raise RuntimeError("executor returned no receipt")
+        return receipt
     return send
 
 

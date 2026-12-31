@@ -1,0 +1,19 @@
+{
+  "test": {
+    "verified": true,
+    "hosts": ["127.0.0.1", "localhost"],
+    "open": null,
+    "selectors": {"already": "#already-responded", "text": "#response-text", "price": "#response-price", "submit": "#send-response", "success": "#response-receipt", "receipt": "#response-receipt"},
+    "receipt_attr": "data-receipt",
+    "receipt_prefix": "test"
+  },
+  "kwork": {
+    "verified": false,
+    "hosts": ["kwork.ru", "www.kwork.ru"],
+    "open": ".projects-offer-btn.want-card__open-review",
+    "open_wait": "textarea",
+    "selectors": {"already": "[class*=already], [class*=responded]", "text": "textarea", "price": "input[name*=price], input[placeholder*=цен], input[placeholder*=стоим]", "submit": ".modal button[type=submit], [class*=modal] button[type=submit]", "success": "[class*=success], [class*=successfully]", "receipt": "[class*=success], [class*=successfully]"},
+    "receipt_attr": "data-receipt",
+    "receipt_prefix": "kwork"
+  }
+}
